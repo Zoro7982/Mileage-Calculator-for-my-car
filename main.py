@@ -1,4 +1,4 @@
-"""Tata Punch iCNG Fuel Log & Mix Mileage mobile app (Flet).
+"""Dual-Fuel CNG & Petrol Fuel Log & Mix Mileage mobile app (Flet).
 
 Run locally:
     python main.py
@@ -14,9 +14,9 @@ from typing import Optional
 
 import flet as ft
 
-from punch_mileage.calculator import ValidationError, calculate_mix
-from punch_mileage.chart import ChartSeries, build_line_chart
-from punch_mileage.storage import (
+from cng_fuel_log.calculator import ValidationError, calculate_mix
+from cng_fuel_log.chart import ChartSeries, build_line_chart
+from cng_fuel_log.storage import (
     AppSettings,
     TripRecord,
     TripStore,
@@ -113,8 +113,8 @@ def _section_header(title: str, icon: ft.IconData, color: str) -> ft.Row:
     )
 
 
-class PunchMileageApp:
-    """Controller for the Tata Punch iCNG Fuel Log & Mix Mileage mobile UI."""
+class CNGFuelLogApp:
+    """Controller for the dual-fuel CNG + Petrol Fuel Log & Mix Mileage mobile UI."""
 
     def __init__(self, page: ft.Page, store: Optional[TripStore] = None) -> None:
         self.page = page
@@ -144,7 +144,7 @@ class PunchMileageApp:
         self._refresh_dashboard()
 
     def _configure_page(self) -> None:
-        self.page.title = "Punch iCNG Fuel Log"
+        self.page.title = "CNG Mix Fuel Log"
         self.page.bgcolor = SURFACE_BG
         self.page.theme_mode = ft.ThemeMode.LIGHT
         self.page.theme = ft.Theme(color_scheme_seed=CNG_COLOR, use_material3=True)
@@ -1724,8 +1724,8 @@ class PunchMileageApp:
             return
 
         new_settings = AppSettings(
-            vehicle_name=self.set_vehicle.value.strip() or "Tata Punch iCNG",
-            vehicle_reg=self.set_reg.value.strip().upper() or "MY PUNCH",
+            vehicle_name=self.set_vehicle.value.strip() or "My CNG Car",
+            vehicle_reg=self.set_reg.value.strip().upper() or "MY CAR",
             cng_rate_per_kg=cng_rate,
             petrol_rate_per_litre=petrol_rate,
             baseline_petrol_mileage=petrol_avg,
@@ -1807,7 +1807,7 @@ class PunchMileageApp:
 
 
 def main(page: ft.Page) -> None:
-    PunchMileageApp(page)
+    CNGFuelLogApp(page)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,16 @@
 [project]
-name = "punch-icng-mileage"
+name = "cng-mix-fuel-log"
 version = "1.0.0"
-description = "Dual-fuel CNG & Petrol mileage calculator mobile app for Tata Punch iCNG"
+description = "Dual-fuel CNG & Petrol fuel log and mileage calculator mobile app"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.1.0",
 ]
 
 [tool.flet]
-org = "com.punchicng"
-product = "Punch iCNG Mileage"
-company = "Personal"
+org = "com.cngfuellog"
+product = "CNG Mix Fuel Log"
+company = "Open Source"
 copyright = "2026"
 
 [tool.flet.app]

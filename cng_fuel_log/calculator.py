@@ -1,6 +1,6 @@
 """Core fuel mileage and dual-fuel (CNG + Petrol) calculation engine.
 
-Designed for dual-fuel vehicles like the Tata Punch iCNG so that petrol
+Designed for dual-fuel CNG + Petrol vehicles so that petrol
 distance never inflates CNG km/kg mileage, while still computing blended
 running costs, effective petrol-equivalent mileage, and savings.
 """

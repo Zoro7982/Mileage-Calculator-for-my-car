@@ -1,18 +1,18 @@
-"""Unit tests for Tata Punch iCNG mileage calculator and trip storage."""
+"""Unit tests for dual-fuel CNG + Petrol mileage calculator and fuel-log storage."""
 
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
-from punch_mileage.calculator import (
+from cng_fuel_log.calculator import (
     ValidationError,
     calculate_cng,
     calculate_mix,
     calculate_petrol,
     resolve_distance,
 )
-from punch_mileage.storage import (
+from cng_fuel_log.storage import (
     AppSettings,
     TripStore,
     build_fuel_log_payload,

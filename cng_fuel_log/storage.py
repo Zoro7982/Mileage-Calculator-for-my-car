@@ -1,4 +1,4 @@
-"""Local JSON persistence and fuel-log computation for Tata Punch iCNG."""
+"""Local JSON persistence and fuel-log computation for dual-fuel CNG + Petrol cars."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
-from punch_mileage.calculator import FuelMode, ValidationError, calculate_cng, calculate_mix, calculate_petrol
+from cng_fuel_log.calculator import FuelMode, ValidationError, calculate_cng, calculate_mix, calculate_petrol
 
 
 def _parse_dt(recorded_at: Optional[str], created_at: str) -> datetime:
@@ -46,8 +46,8 @@ def format_month_label(month_key: str) -> str:
 class AppSettings:
     """User-configurable vehicle, fuel rate, and odometer defaults."""
 
-    vehicle_name: str = "Tata Punch iCNG"
-    vehicle_reg: str = "MY PUNCH"
+    vehicle_name: str = "My CNG Car"
+    vehicle_reg: str = "MY CAR"
     cng_rate_per_kg: float = 95.0
     petrol_rate_per_litre: float = 105.0
     baseline_petrol_mileage: float = 18.0
@@ -387,7 +387,7 @@ def build_fuel_log_payload(
 
 def default_data_path() -> Path:
     """Default local storage location in user's home directory."""
-    return Path.home() / ".punch_icng_mileage" / "data.json"
+    return Path.home() / ".cng_fuel_log" / "data.json"
 
 
 class TripStore:

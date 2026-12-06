@@ -1,6 +1,6 @@
-"""Tata Punch iCNG dual-fuel mileage calculator package."""
+"""Dual-fuel CNG & Petrol fuel log and mileage calculator package."""
 
-from punch_mileage.calculator import (
+from cng_fuel_log.calculator import (
     CNGResult,
     MixResult,
     PetrolResult,
@@ -10,7 +10,7 @@ from punch_mileage.calculator import (
     calculate_petrol,
     resolve_distance,
 )
-from punch_mileage.storage import (
+from cng_fuel_log.storage import (
     AppSettings,
     LifetimeStats,
     OdometerStats,

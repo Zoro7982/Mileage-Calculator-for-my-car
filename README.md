@@ -1,6 +1,6 @@
-# Tata Punch iCNG — Fuel Log & Mix Mileage Mobile App
+# CNG Mix Fuel Log — Dual-Fuel Mileage Mobile App
 
-A Python mobile app (built with **Flet**) modeled after a real pump-side fuel logbook for dual-fuel **Tata Punch iCNG** owners — keeping **petrol distance strictly separate from CNG `km/kg` mileage**.
+An open-source Python mobile app (built with **Flet**) modeled after a real pump-side fuel logbook for **any dual-fuel CNG + Petrol car** — keeping **petrol distance strictly separate from CNG `km/kg` mileage**.
 
 ## Why Mix Mode?
 If you fill **9 kg CNG at ₹95/kg** (₹855) and drive **300 km on CNG + 100 km on Petrol** (400 km total):
@@ -13,7 +13,7 @@ If you fill **9 kg CNG at ₹95/kg** (₹855) and drive **300 km on CNG + 100 km
 
 ## Screens & Flow
 1. **Fuel Logs Dashboard (Home):**
-   - Vehicle header (`Tata Punch iCNG` / registration number).
+   - Vehicle header (custom car model & registration number).
    - **Monthly** summary by default (`Spent in Month` + `Average Mileage` + current odometer) with **Weekly** and **All (Lifetime)** toggles.
    - **Area / Line Graph** switching between **Spent ₹** (cumulative monthly spend) and **Mileage** (`CNG km/kg` + `Petrol km/L`).
    - **Recently Visited** fuel stations for 1-tap logging.
@@ -24,7 +24,7 @@ If you fill **9 kg CNG at ₹95/kg** (₹855) and drive **300 km on CNG + 100 km
    - **Step 3:** Odometer Reading showing **`LAST READING`** chip (`Skip Odo →` supported) + optional **Mix Petrol Distance (`km`)** so petrol km is excluded from CNG mileage.
    - **Step 4:** Billing & Odometer review with **Full Tank** switch (`Full` vs `Partial` fill) and **Save Fuel Log**.
 3. **Mix Calc Tab:** Quick calculator to test `CNG km + Petrol km` runs and auto-save directly to Fuel Logs.
-4. **Vehicle Tab:** Configure vehicle name, registration number, default CNG/Petrol prices, baseline petrol `km/L`, and starting/current odometer.
+4. **Vehicle Tab:** Configure your car model, registration number, default CNG/Petrol prices, baseline petrol `km/L`, CNG tank reference, and starting/current odometer.
 
 ## Run Locally
 ```bash

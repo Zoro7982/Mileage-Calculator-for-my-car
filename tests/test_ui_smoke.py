@@ -5,9 +5,9 @@ import types
 import unittest
 from pathlib import Path
 
-from main import PunchMileageApp
-from punch_mileage.chart import ChartSeries, build_line_chart
-from punch_mileage.storage import TripStore
+from main import CNGFuelLogApp
+from cng_fuel_log.chart import ChartSeries, build_line_chart
+from cng_fuel_log.storage import TripStore
 
 
 class _DummyWindow:
@@ -50,7 +50,7 @@ class TestUISmoke(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = TripStore(Path(tmpdir) / "ui_test.json")
             page = _DummyPage()
-            app = PunchMileageApp(page, store=store)
+            app = CNGFuelLogApp(page, store=store)
 
             self.assertEqual(app.stats_scope, "monthly")
             self.assertEqual(len(store.trips), 0)
