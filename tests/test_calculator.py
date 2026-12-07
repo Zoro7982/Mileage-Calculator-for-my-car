@@ -296,6 +296,23 @@ class TestStorage(unittest.TestCase):
             self.assertEqual(store.trips[0].payment_method, "Card")
             self.assertEqual(store.settings.current_odometer_km, 17070.0)
 
+    def test_default_data_path_uses_flet_storage_and_avoids_unwritable_data(self) -> None:
+        import os
+        from unittest.mock import patch
+        from cng_fuel_log.storage import default_data_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": tmpdir, "HOME": "/data"}):
+                resolved = default_data_path()
+                self.assertEqual(resolved, Path(tmpdir) / "data.json")
+
+            # Even without FLET_APP_STORAGE_DATA, HOME=/data must never return /data/.cng_fuel_log
+            env_without_flet = {k: v for k, v in os.environ.items() if k != "FLET_APP_STORAGE_DATA"}
+            env_without_flet["HOME"] = "/data"
+            with patch.dict(os.environ, env_without_flet, clear=True):
+                resolved_fallback = default_data_path()
+                self.assertFalse(str(resolved_fallback).startswith("/data/.cng_fuel_log"))
+
 
 
 if __name__ == "__main__":

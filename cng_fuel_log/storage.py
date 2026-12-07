@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -385,9 +387,36 @@ def build_fuel_log_payload(
     }
 
 
+def _is_writable_dir(directory: Path) -> bool:
+    """Return True if directory exists (or can be created) and is writable."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        return os.access(directory, os.W_OK)
+    except OSError:
+        return False
+
+
 def default_data_path() -> Path:
-    """Default local storage location in user's home directory."""
-    return Path.home() / ".cng_fuel_log" / "data.json"
+    """Resolve a durable, writable JSON storage path across Android, iOS, and desktop."""
+    flet_data_dir = os.environ.get("FLET_APP_STORAGE_DATA")
+    if flet_data_dir:
+        candidate = Path(flet_data_dir)
+        if _is_writable_dir(candidate):
+            return candidate / "data.json"
+
+    home = Path.home()
+    if str(home) != "/data":
+        home_dir = home / ".cng_fuel_log"
+        if _is_writable_dir(home_dir):
+            return home_dir / "data.json"
+
+    cwd_dir = Path.cwd() / ".cng_fuel_log"
+    if _is_writable_dir(cwd_dir):
+        return cwd_dir / "data.json"
+
+    temp_dir = Path(os.environ.get("FLET_APP_STORAGE_TEMP") or tempfile.gettempdir()) / "cng_fuel_log"
+    _is_writable_dir(temp_dir)
+    return temp_dir / "data.json"
 
 
 class TripStore:
