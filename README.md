@@ -1,47 +1,43 @@
-# CNG Mix Fuel Log — Dual-Fuel Mileage Mobile App
+# CNG Mix Fuel Log — Multi-Car Dual-Fuel Mobile App
 
-An open-source Python mobile app (built with **Flet**) modeled after a real pump-side fuel logbook for **any dual-fuel CNG + Petrol car** — keeping **petrol distance strictly separate from CNG `km/kg` mileage**.
+An open-source Python mobile app (built with **Flet** + **Supabase**) for **CNG, Petrol, Diesel, and Mix (CNG + Petrol / Diesel)** car owners — keeping **liquid-fuel distance strictly separate from CNG `km/kg` mileage**.
 
-## Why Mix Mode?
-If you fill **9 kg CNG at ₹95/kg** (₹855) and drive **300 km on CNG + 100 km on Petrol** (400 km total):
-- **Wrong (standard fuel apps):** `400 km ÷ 9 kg = 44.44 km/kg`
-- **This app (Mix / CNG+Petrol):**
-  - **Pure CNG Mileage:** `300 km ÷ 9 kg = 33.33 km/kg` (₹2.85/km)
-  - **Petrol Portion:** Calculated from exact litres or estimated from your baseline petrol `km/L` (`5.56 L`, `₹583.33`)
-  - **Blended Mix Cost/km:** `₹1,438.33 ÷ 400 km = ₹3.60/km`
-  - **Savings vs Pure Petrol:** `₹895.00 saved (38.4%)`
+## Key Features
+1. **Supabase Auth & Cloud Sync:**
+   - **Email + Password** Sign-In and Sign-Up (captures **Full Name**, **Email ID**, **Car Model** from presets or custom entry, **Fuel Type**, and optional Registration No.).
+   - **Google Sign-In** (Supabase OAuth PKCE flow).
+   - **Guest Mode (Local Only):** Works offline with **no cloud access**; as soon as a guest signs in or creates an account, all local cars and fuel logs **auto-upload and sync** to Supabase.
+2. **Multi-Car Support:**
+   - Pick from built-in popular cars or choose **`Other (Enter car name)`** to enter any custom car.
+   - Switch between multiple cars from the top header or **Vehicle** tab; every car keeps its own odometer, rates, charts, and fuel logs.
+3. **All Fuel Types (`CNG` | `PETROL` | `DIESEL` | `MIX`):**
+   - Log pure **CNG**, **Petrol**, **Diesel**, or **Mix (`CNG + Petrol` / `CNG + Diesel`)** runs.
+   - In Mix mode, liquid-fuel distance (`100 km`) is excluded from CNG `km/kg` (`300 km ÷ 9 kg = 33.33 km/kg`) while tracking blended `₹/km` and savings.
+4. **Fuel Logs Dashboard & 4-Step Pump Flow:**
+   - **Monthly** (default), **Weekly**, and **All (Lifetime)** views with **Spent ₹** and **Mileage** area/line charts.
+   - Tap any log for full billing/odometer details, **Edit Log**, and **Delete Log**.
 
-## Screens & Flow
-1. **Fuel Logs Dashboard (Home):**
-   - Vehicle header (custom car model & registration number).
-   - **Monthly** summary by default (`Spent in Month` + `Average Mileage` + current odometer) with **Weekly** and **All (Lifetime)** toggles.
-   - **Area / Line Graph** switching between **Spent ₹** (cumulative monthly spend) and **Mileage** (`CNG km/kg` + `Petrol km/L`).
-   - **Recently Visited** fuel stations for 1-tap logging.
-   - **Recent Transactions** list — tap any log to open **Fuel Log Details** with **Edit Log** and **Delete Log**.
-2. **`+ Log Fuel` 4-Step Pump Flow (`CNG` | `PETROL` | `MIX`):**
-   - **Step 1:** Total Amount (`₹`) + Fuel Station + Payment Method (`UPI`, `Cash`, `Card`).
-   - **Step 2:** Fuel Price (`₹/kg` or `₹/L`) with quick default chip or **Enter quantity instead** toggle.
-   - **Step 3:** Odometer Reading showing **`LAST READING`** chip (`Skip Odo →` supported) + optional **Mix Petrol Distance (`km`)** so petrol km is excluded from CNG mileage.
-   - **Step 4:** Billing & Odometer review with **Full Tank** switch (`Full` vs `Partial` fill) and **Save Fuel Log**.
-3. **Mix Calc Tab:** Quick calculator to test `CNG km + Petrol km` runs and auto-save directly to Fuel Logs.
-4. **Vehicle Tab:** Configure your car model, registration number, default CNG/Petrol prices, baseline petrol `km/L`, CNG tank reference, and starting/current odometer.
+## Supabase Setup
+1. Create a free project at [supabase.com](https://supabase.com).
+2. Open **SQL Editor** and run [`supabase/schema.sql`](supabase/schema.sql) (creates `profiles`, `vehicles`, `fuel_logs` with Row-Level Security).
+3. *(Optional for Google Sign-In)* In **Authentication → Providers → Google**, enable Google OAuth and add `http://127.0.0.1:*` to **Authentication → URL Configuration → Redirect URLs**.
+4. Copy `.env.example` to `.env` (gitignored) and add your project URL and publishable/anon key, or export environment variables before running/building:
+   ```bash
+   cp .env.example .env
+   # or:
+   export SUPABASE_URL="https://YOUR_PROJECT.supabase.co"
+   export SUPABASE_ANON_KEY="YOUR_PUBLIC_PUBLISHABLE_KEY"
+   ```
 
 ## Run Locally
 ```bash
 .venv/bin/flet run main.py
 ```
 
-## Preview on Your Phone (Android / iOS)
-Install the **Flet** app from Google Play / App Store, then run on the same Wi-Fi network:
-```bash
-.venv/bin/flet run --android main.py
-```
-
 ## Build Standalone Android APK
 ```bash
 .venv/bin/flet build apk
 ```
-*(Requires Flutter / Android SDK configured on your machine.)*
 
 ## Run Tests
 ```bash

@@ -313,6 +313,31 @@ class TestStorage(unittest.TestCase):
                 resolved_fallback = default_data_path()
                 self.assertFalse(str(resolved_fallback).startswith("/data/.cng_fuel_log"))
 
+    def test_clear_and_delete_last_trip_resets_odometer_and_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = TripStore(Path(tmpdir) / "clear.json")
+            self.assertEqual(store.active_vehicle.cng_rate_per_kg, 0.0)
+
+            p = build_fuel_log_payload("cng", 855.0, 95.0, None, 10300.0, 10000.0, True)
+            rec = store.add_trip(note="Fill 1", odometer_km=10300.0, previous_odometer_km=10000.0, **p)
+            self.assertEqual(store.previous_odometer_for(), 10300.0)
+            self.assertEqual(store.active_vehicle.cng_rate_per_kg, 95.0)
+
+            # Deleting last remaining trip clears odometer
+            store.delete_trip(rec.id)
+            self.assertIsNone(store.active_vehicle.current_odometer_km)
+            self.assertIsNone(store.active_vehicle.initial_odometer_km)
+            self.assertIsNone(store.previous_odometer_for())
+
+            # Re-add and then clear_trips -> resets odometer & saved rates
+            store.add_trip(note="Fill 2", odometer_km=10500.0, previous_odometer_km=10200.0, **p)
+            store.clear_trips()
+            self.assertEqual(len(store.trips), 0)
+            self.assertIsNone(store.active_vehicle.current_odometer_km)
+            self.assertIsNone(store.active_vehicle.initial_odometer_km)
+            self.assertIsNone(store.previous_odometer_for())
+            self.assertEqual(store.active_vehicle.cng_rate_per_kg, 0.0)
+
 
 
 if __name__ == "__main__":

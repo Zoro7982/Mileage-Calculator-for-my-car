@@ -10,7 +10,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Literal, Optional
 
-FuelMode = Literal["mix", "cng", "petrol"]
+FuelMode = Literal["mix", "cng", "petrol", "diesel"]
+LiquidFuelType = Literal["petrol", "diesel"]
 
 
 class ValidationError(ValueError):
@@ -77,6 +78,7 @@ class MixResult:
     pure_petrol_trip_cost: Optional[float]
     savings_vs_pure_petrol: Optional[float]
     savings_pct: Optional[float]
+    liquid_fuel_type: LiquidFuelType = "petrol"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -170,21 +172,22 @@ def calculate_cng(
     )
 
 
-def calculate_petrol(
+def calculate_liquid_fuel(
     distance_km: float,
-    petrol_litres: float,
-    petrol_rate_per_litre: Optional[float] = None,
-    petrol_total_cost: Optional[float] = None,
+    litres: float,
+    rate_per_litre: Optional[float] = None,
+    total_cost: Optional[float] = None,
+    fuel_label: str = "Petrol",
 ) -> PetrolResult:
-    """Calculate mileage and running cost for a Petrol-only trip."""
-    dist = _require_positive(distance_km, "Petrol distance (km)")
-    qty = _require_positive(petrol_litres, "Petrol filled (L)")
+    """Calculate mileage and running cost for a Petrol or Diesel trip."""
+    dist = _require_positive(distance_km, f"{fuel_label} distance (km)")
+    qty = _require_positive(litres, f"{fuel_label} filled (L)")
     rate, cost = resolve_rate_and_cost(
         qty,
-        rate=petrol_rate_per_litre,
-        total_cost=petrol_total_cost,
-        qty_label="Petrol filled (L)",
-        rate_label="Petrol price (₹/L)",
+        rate=rate_per_litre,
+        total_cost=total_cost,
+        qty_label=f"{fuel_label} filled (L)",
+        rate_label=f"{fuel_label} price (₹/L)",
     )
     mileage = dist / qty
     cost_per_km = cost / dist
@@ -199,6 +202,38 @@ def calculate_petrol(
     )
 
 
+def calculate_petrol(
+    distance_km: float,
+    petrol_litres: float,
+    petrol_rate_per_litre: Optional[float] = None,
+    petrol_total_cost: Optional[float] = None,
+) -> PetrolResult:
+    """Calculate mileage and running cost for a Petrol-only trip."""
+    return calculate_liquid_fuel(
+        distance_km=distance_km,
+        litres=petrol_litres,
+        rate_per_litre=petrol_rate_per_litre,
+        total_cost=petrol_total_cost,
+        fuel_label="Petrol",
+    )
+
+
+def calculate_diesel(
+    distance_km: float,
+    diesel_litres: float,
+    diesel_rate_per_litre: Optional[float] = None,
+    diesel_total_cost: Optional[float] = None,
+) -> PetrolResult:
+    """Calculate mileage and running cost for a Diesel-only trip."""
+    return calculate_liquid_fuel(
+        distance_km=distance_km,
+        litres=diesel_litres,
+        rate_per_litre=diesel_rate_per_litre,
+        total_cost=diesel_total_cost,
+        fuel_label="Diesel",
+    )
+
+
 def calculate_mix(
     cng_kg: float,
     cng_km: Optional[float] = None,
@@ -210,6 +245,7 @@ def calculate_mix(
     petrol_rate_per_litre: Optional[float] = None,
     petrol_total_cost: Optional[float] = None,
     assumed_petrol_mileage: Optional[float] = 18.0,
+    liquid_fuel_type: LiquidFuelType = "petrol",
 ) -> MixResult:
     """Calculate dual-fuel Mix trip stats without mixing petrol km into CNG mileage.
 
@@ -335,4 +371,5 @@ def calculate_mix(
         pure_petrol_trip_cost=round(pure_petrol_cost, 2) if pure_petrol_cost is not None else None,
         savings_vs_pure_petrol=round(savings, 2) if savings is not None else None,
         savings_pct=round(savings_pct, 1) if savings_pct is not None else None,
+        liquid_fuel_type=liquid_fuel_type,
     )

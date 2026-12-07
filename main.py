@@ -1,4 +1,4 @@
-"""Dual-Fuel CNG & Petrol Fuel Log & Mix Mileage mobile app (Flet).
+"""Dual-Fuel CNG, Petrol & Diesel Fuel Log & Mix Mileage mobile app (Flet + Supabase).
 
 Run locally:
     python main.py
@@ -8,6 +8,7 @@ Run locally:
 
 from __future__ import annotations
 
+import asyncio
 from calendar import monthrange
 from datetime import datetime
 from typing import Optional
@@ -16,18 +17,35 @@ import flet as ft
 
 from cng_fuel_log.calculator import ValidationError, calculate_mix
 from cng_fuel_log.chart import ChartSeries, build_line_chart
+from cng_fuel_log.presets import (
+    CAR_PRESET_MAP,
+    CAR_PRESETS,
+    CUSTOM_CAR_OPTION,
+    FUEL_CONFIG_LABELS,
+    FUEL_CONFIG_OPTIONS,
+    FuelConfig,
+)
 from cng_fuel_log.storage import (
-    AppSettings,
     TripRecord,
     TripStore,
+    VehicleProfile,
     build_fuel_log_payload,
     format_month_label,
+)
+from cng_fuel_log.supabase_client import (
+    LocalOAuthCallbackServer,
+    SupabaseClient,
+    SupabaseError,
+    extract_oauth_code_or_tokens,
+    generate_pkce_pair,
 )
 
 CNG_COLOR = "#0F766E"
 CNG_BG = "#CCFBF1"
 PETROL_COLOR = "#D97706"
 PETROL_BG = "#FEF3C7"
+DIESEL_COLOR = "#7C3AED"
+DIESEL_BG = "#EDE9FE"
 CHART_BLUE = "#2563EB"
 DARK_HEADER = "#111827"
 MIX_COLOR = "#1E293B"
@@ -54,6 +72,38 @@ def _parse_required_float(raw: str, label: str) -> float:
     return val
 
 
+FLOAT_INPUT_FILTER = ft.InputFilter(
+    regex_string=r"[0-9.]",
+    allow=True,
+    replacement_string="",
+)
+
+
+def _sanitize_float_text(raw: str) -> str:
+    """Keep digits and at most one decimal point."""
+    filtered = "".join(ch for ch in raw if ch.isdigit() or ch == ".")
+    if filtered.count(".") <= 1:
+        return filtered
+    first, rest = filtered.split(".", 1)
+    return f"{first}.{rest.replace('.', '')}"
+
+
+def _make_float_on_change(callback=None):
+    def _handler(e: ft.ControlEvent) -> None:
+        ctrl = e.control
+        cleaned = _sanitize_float_text(ctrl.value or "")
+        if cleaned != (ctrl.value or ""):
+            ctrl.value = cleaned
+            try:
+                ctrl.update()
+            except RuntimeError:
+                pass
+        if callback is not None:
+            callback(e)
+
+    return _handler
+
+
 def _num_field(
     label: str,
     value: str = "",
@@ -68,11 +118,17 @@ def _num_field(
         hint_text=hint,
         suffix=ft.Text(suffix, size=12, color=MUTED_TEXT) if suffix else None,
         keyboard_type=ft.KeyboardType.NUMBER,
+        input_filter=FLOAT_INPUT_FILTER,
+        autocorrect=False,
+        enable_suggestions=False,
+        smart_dashes_type=False,
+        smart_quotes_type=False,
+        capitalization=ft.TextCapitalization.NONE,
         border_radius=12,
         dense=True,
         bgcolor=CARD_BG,
         expand=expand,
-        on_change=on_change,
+        on_change=_make_float_on_change(on_change),
     )
 
 
@@ -113,35 +169,61 @@ def _section_header(title: str, icon: ft.IconData, color: str) -> ft.Row:
     )
 
 
-class CNGFuelLogApp:
-    """Controller for the dual-fuel CNG + Petrol Fuel Log & Mix Mileage mobile UI."""
+def _car_dropdown_options() -> list[ft.dropdown.Option]:
+    opts = [ft.dropdown.Option(key=p.name, text=p.name) for p in CAR_PRESETS]
+    opts.append(ft.dropdown.Option(key=CUSTOM_CAR_OPTION, text=CUSTOM_CAR_OPTION))
+    return opts
 
-    def __init__(self, page: ft.Page, store: Optional[TripStore] = None) -> None:
+
+def _fuel_config_options() -> list[ft.dropdown.Option]:
+    return [ft.dropdown.Option(key=k, text=label) for k, label in FUEL_CONFIG_OPTIONS]
+
+
+class CNGFuelLogApp:
+    """Controller for the open dual-fuel CNG/Petrol/Diesel Fuel Log mobile UI."""
+
+    def __init__(
+        self,
+        page: ft.Page,
+        store: Optional[TripStore] = None,
+        supabase_client: Optional[SupabaseClient] = None,
+    ) -> None:
         self.page = page
         self.store = store or TripStore()
-        self.current_tab = 0  # 0: Fuel Logs, 1: Mix Calc, 2: Setup
+        self._supa_override = supabase_client
+        self.current_tab = 0  # 0: Fuel Logs, 1: Mix Calc, 2: Vehicle & Account
 
-        # Dashboard state (Monthly default with All/Lifetime & Weekly options)
-        self.stats_scope = "monthly"  # "monthly", "weekly", "all"
-        self.chart_metric = "spent"  # "spent" or "mileage"
+        # Show auth screen on first launch unless already signed in or guest chosen
+        self.auth_screen_active = (self.store.session is None) and (not self.store.guest_chosen)
+
+        # Dashboard state (Monthly default with Weekly and All/Lifetime options)
+        self.stats_scope = "monthly"
+        self.chart_metric = "spent"
         self.selected_month = datetime.now().strftime("%Y-%m")
 
         # Log Fuel wizard state
         self.wizard_active = False
-        self.wizard_step = 1  # 1: Amount, 2: Price/Qty, 3: Odo (+Mix), 4: Review
+        self.wizard_step = 1
         self.editing_trip_id: Optional[str] = None
-        self.log_fuel_mode = "cng"  # "cng", "petrol", "mix"
+        self.log_fuel_mode = "cng"  # "cng", "petrol", "diesel", "mix"
+        self.log_mix_liquid = "petrol"  # "petrol" or "diesel"
         self.log_enter_qty_mode = False
         self.log_payment = "UPI"
         self.log_full_tank = True
 
+        self.url_launcher = ft.UrlLauncher()
+        if hasattr(self.page, "services"):
+            self.page.services.append(self.url_launcher)
+
         self._configure_page()
+        self._build_auth_controls()
         self._build_dashboard_controls()
         self._build_wizard_controls()
         self._build_mix_calc_controls()
         self._build_settings_controls()
         self._mount_shell()
         self._refresh_dashboard()
+        self._refresh_account_panel()
 
     def _configure_page(self) -> None:
         self.page.title = "CNG Mix Fuel Log"
@@ -160,40 +242,492 @@ class CNGFuelLogApp:
         )
         self.page.show_dialog(snack)
 
+    def _get_supa_client(self) -> SupabaseClient:
+        if self._supa_override is not None:
+            return self._supa_override
+        return SupabaseClient(self.store.cloud_config)
+
     # ==================================================================
-    # 1. FUEL LOGS DASHBOARD (HOME)
+    # 0. AUTHENTICATION VIEW (EMAIL+PASS, GOOGLE SIGN-IN, GUEST MODE)
+    # ==================================================================
+    def _build_auth_controls(self) -> None:
+        self.auth_mode = "signin"  # "signin" or "signup"
+        self.auth_mode_toggle = ft.SegmentedButton(
+            selected=["signin"],
+            segments=[
+                ft.Segment(value="signin", label=ft.Text("Sign In")),
+                ft.Segment(value="signup", label=ft.Text("Sign Up")),
+            ],
+            on_change=self._on_auth_mode_change,
+        )
+
+        self.auth_name = ft.TextField(
+            label="Full Name",
+            hint_text="e.g., Rahul Sharma",
+            border_radius=12,
+            dense=True,
+            bgcolor=CARD_BG,
+            visible=False,
+        )
+        self.auth_email = ft.TextField(
+            label="Email ID",
+            hint_text="you@example.com",
+            keyboard_type=ft.KeyboardType.EMAIL,
+            border_radius=12,
+            dense=True,
+            bgcolor=CARD_BG,
+        )
+        self.auth_password = ft.TextField(
+            label="Password",
+            password=True,
+            can_reveal_password=True,
+            border_radius=12,
+            dense=True,
+            bgcolor=CARD_BG,
+        )
+
+        # Car selection during Sign Up (with "Other" custom car fallback + fuel config)
+        self.auth_car_dropdown = ft.Dropdown(
+            label="Which car do you drive?",
+            value=CAR_PRESETS[0].name,
+            options=_car_dropdown_options(),
+            on_select=self._on_auth_car_select,
+            border_radius=12,
+            dense=True,
+            enable_search=True,
+        )
+        self.auth_custom_car = ft.TextField(
+            label="Your Car Name",
+            hint_text="e.g., Skoda Slavia / Custom Car",
+            border_radius=12,
+            dense=True,
+            bgcolor=CARD_BG,
+            visible=False,
+        )
+        self.auth_fuel_dropdown = ft.Dropdown(
+            label="Fuel Type",
+            value=CAR_PRESETS[0].default_fuel_config,
+            options=_fuel_config_options(),
+            border_radius=12,
+            dense=True,
+        )
+        self.auth_car_reg = ft.TextField(
+            label="Registration No. (optional)",
+            hint_text="e.g., DL01AB1234",
+            border_radius=12,
+            dense=True,
+            bgcolor=CARD_BG,
+        )
+        self.auth_signup_car_box = ft.Column(
+            spacing=8,
+            visible=False,
+            controls=[
+                self.auth_car_dropdown,
+                self.auth_custom_car,
+                self.auth_fuel_dropdown,
+                self.auth_car_reg,
+            ],
+        )
+
+        self.auth_submit_btn = ft.FilledButton(
+            content="Sign In",
+            icon=ft.Icons.LOGIN,
+            bgcolor=DARK_HEADER,
+            on_click=self._on_auth_submit,
+            expand=True,
+        )
+        self.auth_google_btn = ft.OutlinedButton(
+            content="Continue with Google",
+            icon=ft.Icons.ACCOUNT_CIRCLE,
+            on_click=self._on_google_signin_clicked,
+            expand=True,
+        )
+        self.auth_guest_btn = ft.TextButton(
+            content="Continue as Guest (Local Only)",
+            icon=ft.Icons.PERSON_OUTLINE,
+            on_click=self._on_continue_as_guest,
+        )
+
+        self.auth_cloud_hint = ft.Text(
+            "", size=11, color=PETROL_COLOR, text_align=ft.TextAlign.CENTER
+        )
+
+        self.auth_view = ft.Column(
+            spacing=12,
+            visible=self.auth_screen_active,
+            controls=[
+                _card(
+                    ft.Column(
+                        spacing=6,
+                        controls=[
+                            ft.Text(
+                                "Welcome to CNG Mix Fuel Log",
+                                size=18,
+                                weight=ft.FontWeight.BOLD,
+                                color=MIX_COLOR,
+                            ),
+                            ft.Text(
+                                "Track CNG, Petrol, Diesel & Mix mileage for all your cars. Sign in to sync to cloud, or continue as Guest locally.",
+                                size=12,
+                                color=MUTED_TEXT,
+                            ),
+                        ],
+                    ),
+                    border_color="#99F6E4",
+                    bgcolor="#F0FDFA",
+                ),
+                _card(
+                    ft.Column(
+                        spacing=10,
+                        controls=[
+                            self.auth_mode_toggle,
+                            self.auth_name,
+                            self.auth_email,
+                            self.auth_password,
+                            self.auth_signup_car_box,
+                            ft.Row([self.auth_submit_btn]),
+                            ft.Row([self.auth_google_btn]),
+                            self.auth_cloud_hint,
+                            ft.Divider(height=1, color=BORDER_COLOR),
+                            ft.Column(
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                spacing=2,
+                                controls=[
+                                    self.auth_guest_btn,
+                                    ft.Text(
+                                        "Guest mode saves locally only (no cloud sync). Signing in later automatically uploads your guest logs.",
+                                        size=11,
+                                        color=MUTED_TEXT,
+                                        text_align=ft.TextAlign.CENTER,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                ),
+            ],
+        )
+
+    def _on_auth_mode_change(self, e: ft.ControlEvent) -> None:
+        self.auth_mode = next(iter(e.control.selected), "signin")
+        is_signup = self.auth_mode == "signup"
+        self.auth_name.visible = is_signup
+        self.auth_signup_car_box.visible = is_signup
+        self.auth_submit_btn.content = "Create Account" if is_signup else "Sign In"
+        self.auth_google_btn.content = "Sign Up with Google" if is_signup else "Continue with Google"
+        self.page.update()
+
+    def _on_auth_car_select(self, e: ft.ControlEvent) -> None:
+        chosen = self.auth_car_dropdown.value or ""
+        is_custom = chosen == CUSTOM_CAR_OPTION
+        self.auth_custom_car.visible = is_custom
+        if not is_custom and chosen in CAR_PRESET_MAP:
+            self.auth_fuel_dropdown.value = CAR_PRESET_MAP[chosen].default_fuel_config
+        self.page.update()
+
+    def _build_signup_vehicle_from_auth(self) -> VehicleProfile:
+        chosen = self.auth_car_dropdown.value or CAR_PRESETS[0].name
+        if chosen == CUSTOM_CAR_OPTION:
+            car_name = self.auth_custom_car.value.strip()
+            if not car_name:
+                raise ValidationError("Please enter your car name.")
+            preset = None
+        else:
+            car_name = chosen
+            preset = CAR_PRESET_MAP.get(chosen)
+
+        fuel_cfg: FuelConfig = self.auth_fuel_dropdown.value or "cng_petrol"  # type: ignore[assignment]
+        reg = self.auth_car_reg.value.strip().upper() or "MY CAR"
+        baseline = preset.default_liquid_mileage if preset else 18.0
+        tank = preset.default_cng_tank_kg if (preset and preset.default_cng_tank_kg > 0) else 9.5
+
+        return VehicleProfile(
+            id=f"veh_{datetime.now().strftime('%H%M%S%f')[:10]}",
+            vehicle_name=car_name,
+            vehicle_reg=reg,
+            fuel_config=fuel_cfg,
+            baseline_petrol_mileage=baseline,
+            cng_tank_capacity_kg=tank,
+            is_default_placeholder=False,
+        )
+
+    def _refresh_auth_hint(self) -> None:
+        if self.store.cloud_config.is_configured or self._supa_override is not None:
+            self.auth_cloud_hint.value = ""
+        else:
+            self.auth_cloud_hint.value = (
+                "Tip: Configure Supabase URL & Anon Key below to enable Cloud Auth & Sync."
+            )
+
+    def _open_auth_screen(self, mode: str = "signin") -> None:
+        self.auth_mode = mode
+        self.auth_mode_toggle.selected = [mode]
+        is_signup = mode == "signup"
+        self.auth_name.visible = is_signup
+        self.auth_signup_car_box.visible = is_signup
+        self.auth_submit_btn.content = "Create Account" if is_signup else "Sign In"
+        self.auth_google_btn.content = "Sign Up with Google" if is_signup else "Continue with Google"
+        self.auth_screen_active = True
+        self.wizard_active = False
+        self._refresh_auth_hint()
+        self._refresh_view_visibility()
+        self.page.update()
+
+    def _on_continue_as_guest(self, _e: ft.ControlEvent) -> None:
+        self.store.enter_guest_mode()
+        self.auth_screen_active = False
+        self._refresh_dashboard()
+        self._refresh_account_panel()
+        self._refresh_view_visibility()
+        self._notify("Guest Mode active (saved locally on this device only).")
+        self.page.update()
+
+    def _finish_cloud_login(
+        self,
+        session,
+        signup_vehicle: Optional[VehicleProfile] = None,
+    ) -> None:
+        client = self._get_supa_client()
+        up_vehs, up_logs = self.store.sync_after_login(
+            session, client=client, signup_vehicle=signup_vehicle
+        )
+        self.auth_screen_active = False
+        self._refresh_settings_inputs()
+        self._refresh_dashboard()
+        self._refresh_account_panel()
+        self._refresh_view_visibility()
+        if up_logs > 0 or up_vehs > 0:
+            self._notify(
+                f"Signed in! Auto-uploaded {up_logs} guest log(s) and {up_vehs} car(s) to cloud."
+            )
+        else:
+            self._notify(f"Signed in as {session.full_name or session.email}!")
+        self.page.update()
+
+    def _on_auth_submit(self, _e: ft.ControlEvent) -> None:
+        email = self.auth_email.value.strip()
+        password = self.auth_password.value
+        if not email or "@" not in email:
+            self._notify("Enter a valid email ID.", error=True)
+            return
+        if len(password) < 6:
+            self._notify("Password must be at least 6 characters.", error=True)
+            return
+
+        client = self._get_supa_client()
+        if self.auth_mode == "signup":
+            full_name = self.auth_name.value.strip()
+            if not full_name:
+                self._notify("Please enter your full name.", error=True)
+                return
+            try:
+                signup_vehicle = self._build_signup_vehicle_from_auth()
+                session, needs_confirm, msg = client.sign_up_email(email, password, full_name)
+            except (ValidationError, SupabaseError) as exc:
+                self._notify(str(exc), error=True)
+                return
+
+            if needs_confirm or session is None:
+                # Save chosen vehicle locally so it auto-uploads when user confirms & signs in!
+                self.store.add_vehicle(signup_vehicle, make_active=True, client=None)
+                self.auth_mode = "signin"
+                self.auth_mode_toggle.selected = ["signin"]
+                self.auth_name.visible = False
+                self.auth_signup_car_box.visible = False
+                self.auth_submit_btn.content = "Sign In"
+                self._notify(msg)
+                self.page.update()
+                return
+
+            try:
+                self._finish_cloud_login(session, signup_vehicle=signup_vehicle)
+            except SupabaseError as exc:
+                self._notify(str(exc), error=True)
+            return
+
+        # Sign In
+        try:
+            session = client.sign_in_email(email, password)
+            self._finish_cloud_login(session)
+        except SupabaseError as exc:
+            self._notify(str(exc), error=True)
+
+    def _on_google_signin_clicked(self, _e: ft.ControlEvent) -> None:
+        client = self._get_supa_client()
+        if not client.config.is_configured:
+            self._notify(
+                "Configure Supabase URL & Anon Key first to use Google Sign-In.",
+                error=True,
+            )
+            return
+
+        signup_vehicle: Optional[VehicleProfile] = None
+        if self.auth_mode == "signup":
+            try:
+                signup_vehicle = self._build_signup_vehicle_from_auth()
+            except ValidationError as exc:
+                self._notify(str(exc), error=True)
+                return
+
+        verifier, challenge = generate_pkce_pair()
+        callback_srv = LocalOAuthCallbackServer()
+        oauth_url = client.build_google_oauth_url(callback_srv.redirect_uri, challenge)
+
+        manual_code_field = ft.TextField(
+            label="Or paste redirected URL / code (if browser didn't return automatically)",
+            hint_text="http://127.0.0.1:.../callback?code=...",
+            border_radius=12,
+            dense=True,
+        )
+        cancelled = {"flag": False}
+
+        def complete_from_manual(_ev: ft.ControlEvent) -> None:
+            raw = manual_code_field.value.strip()
+            code, tokens = extract_oauth_code_or_tokens(raw)
+            try:
+                if code:
+                    session = client.exchange_pkce_code(code, verifier)
+                elif tokens and tokens.get("access_token"):
+                    session = client.fetch_user_from_token(
+                        tokens["access_token"], tokens.get("refresh_token", "")
+                    )
+                else:
+                    self._notify("Could not find an auth code or token in that text.", error=True)
+                    return
+                cancelled["flag"] = True
+                callback_srv.close()
+                self.page.pop_dialog()
+                self._finish_cloud_login(session, signup_vehicle=signup_vehicle)
+            except SupabaseError as exc:
+                self._notify(str(exc), error=True)
+
+        def cancel_google(_ev: ft.ControlEvent) -> None:
+            cancelled["flag"] = True
+            callback_srv.close()
+            self.page.pop_dialog()
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Complete Google Sign-In"),
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    ft.Text(
+                        "Finish signing in with Google in the browser that just opened. This dialog closes automatically once redirected.",
+                        size=12,
+                        color=MUTED_TEXT,
+                    ),
+                    manual_code_field,
+                ],
+            ),
+            actions=[
+                ft.TextButton(content="Cancel", on_click=cancel_google),
+                ft.FilledButton(content="Verify Code", bgcolor=DARK_HEADER, on_click=complete_from_manual),
+            ],
+        )
+        self.page.show_dialog(dialog)
+
+        async def _launch_and_wait() -> None:
+            try:
+                await self.url_launcher.launch_url(oauth_url)
+                code = await asyncio.to_thread(callback_srv.wait_for_code, 180.0)
+                if cancelled["flag"]:
+                    return
+                if code:
+                    session = await asyncio.to_thread(client.exchange_pkce_code, code, verifier)
+                    self.page.pop_dialog()
+                    self._finish_cloud_login(session, signup_vehicle=signup_vehicle)
+            except Exception as exc:
+                if not cancelled["flag"]:
+                    self._notify(f"Google Sign-In failed: {exc}", error=True)
+            finally:
+                callback_srv.close()
+
+        self.page.run_task(_launch_and_wait)
+
+    # ==================================================================
+    # 1. FUEL LOGS DASHBOARD (HOME) + MULTI-CAR HEADER
     # ==================================================================
     def _build_dashboard_controls(self) -> None:
         self.header_reg = ft.Text(
-            self.store.settings.vehicle_reg, size=16, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE
+            self.store.active_vehicle.vehicle_reg,
+            size=15,
+            weight=ft.FontWeight.BOLD,
+            color=ft.Colors.WHITE,
         )
         self.header_sub = ft.Text(
-            f"{self.store.settings.vehicle_name} • CNG, PETROL",
+            "",
             size=11,
             color="#94A3B8",
         )
+        self.header_sync_badge = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+            border_radius=12,
+            bgcolor="#1F2937",
+            content=ft.Text("Guest", size=11, color=ft.Colors.WHITE, weight=ft.FontWeight.W_600),
+            on_click=self._on_header_sync_clicked,
+        )
+
         self.dark_header = ft.Container(
             bgcolor=DARK_HEADER,
-            padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
             content=ft.Row(
                 [
-                    ft.Row(
-                        [
-                            ft.Container(
-                                content=ft.Icon(ft.Icons.DIRECTIONS_CAR, color=ft.Colors.WHITE, size=22),
-                                bgcolor="#1F2937",
-                                padding=8,
-                                border_radius=10,
-                            ),
-                            ft.Column([self.header_reg, self.header_sub], spacing=1),
-                        ],
-                        spacing=10,
+                    ft.Container(
+                        on_click=lambda _e: self._open_car_switcher_dialog(),
+                        content=ft.Row(
+                            [
+                                ft.Container(
+                                    content=ft.Icon(ft.Icons.DIRECTIONS_CAR, color=ft.Colors.WHITE, size=20),
+                                    bgcolor="#1F2937",
+                                    padding=7,
+                                    border_radius=10,
+                                ),
+                                ft.Column(
+                                    [
+                                        ft.Row(
+                                            [
+                                                self.header_reg,
+                                                ft.Icon(
+                                                    ft.Icons.KEYBOARD_ARROW_DOWN,
+                                                    color="#94A3B8",
+                                                    size=18,
+                                                ),
+                                            ],
+                                            spacing=2,
+                                        ),
+                                        self.header_sub,
+                                    ],
+                                    spacing=1,
+                                ),
+                            ],
+                            spacing=8,
+                        ),
                     ),
-                    ft.IconButton(
-                        icon=ft.Icons.TUNE,
-                        icon_color="#94A3B8",
-                        tooltip="Vehicle Setup",
-                        on_click=lambda _e: self._switch_tab(2),
+                    self.header_sync_badge,
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            ),
+        )
+
+        self.guest_banner = ft.Container(
+            visible=False,
+            bgcolor="#FFFBEB",
+            border=ft.Border.all(1, "#FDE68A"),
+            border_radius=12,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            content=ft.Row(
+                [
+                    ft.Text(
+                        "Guest Mode (Local only). Sign in to sync logs to cloud.",
+                        size=11,
+                        color="#92400E",
+                        expand=True,
+                    ),
+                    ft.TextButton(
+                        content="Sign In",
+                        on_click=lambda _e: self._open_auth_screen("signin"),
                     ),
                 ],
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -252,6 +786,7 @@ class CNGFuelLogApp:
         self.dashboard_view = ft.Column(
             spacing=12,
             controls=[
+                self.guest_banner,
                 _card(
                     ft.Column(
                         spacing=10,
@@ -292,9 +827,179 @@ class CNGFuelLogApp:
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
                 self.transactions_list,
-                ft.Container(height=64),  # Breathing room for FAB
+                ft.Container(height=64),
             ],
         )
+
+    def _on_header_sync_clicked(self, _e: ft.ControlEvent) -> None:
+        if self.store.is_guest:
+            self._open_auth_screen("signin")
+        else:
+            self._sync_cloud_now()
+
+    def _sync_cloud_now(self) -> None:
+        if self.store.session is None:
+            self._open_auth_screen("signin")
+            return
+        try:
+            up_v, up_l = self.store.sync_after_login(
+                self.store.session, client=self._get_supa_client()
+            )
+            self._refresh_settings_inputs()
+            self._refresh_dashboard()
+            self._refresh_account_panel()
+            self._notify(f"Synced with cloud! (Uploaded {up_l} pending logs, {up_v} cars)")
+            self.page.update()
+        except SupabaseError as exc:
+            self._notify(str(exc), error=True)
+
+    def _open_car_switcher_dialog(self) -> None:
+        items: list[ft.Control] = []
+        for veh in self.store.vehicles:
+            is_active = veh.id == self.store.active_vehicle_id
+            fuel_lbl = FUEL_CONFIG_LABELS.get(veh.fuel_config, veh.fuel_config)
+
+            def select_car(_e, vid=veh.id) -> None:
+                self.store.switch_vehicle(vid, client=self._get_supa_client() if not self.store.is_guest else None)
+                self.page.pop_dialog()
+                self._refresh_settings_inputs()
+                self._refresh_dashboard()
+                self._refresh_account_panel()
+                self.page.update()
+
+            items.append(
+                ft.Container(
+                    padding=10,
+                    border_radius=12,
+                    bgcolor=CNG_BG if is_active else "#F8FAFC",
+                    border=ft.Border.all(1, CNG_COLOR if is_active else BORDER_COLOR),
+                    on_click=select_car,
+                    content=ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(
+                                        f"{veh.vehicle_name} ({veh.vehicle_reg})",
+                                        size=13,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=MIX_COLOR,
+                                    ),
+                                    ft.Text(fuel_lbl, size=11, color=MUTED_TEXT),
+                                ],
+                                spacing=2,
+                                expand=True,
+                            ),
+                            ft.Icon(
+                                ft.Icons.CHECK_CIRCLE if is_active else ft.Icons.RADIO_BUTTON_UNCHECKED,
+                                color=CNG_COLOR if is_active else MUTED_TEXT,
+                                size=18,
+                            ),
+                        ]
+                    ),
+                )
+            )
+
+        def open_add_car(_e: ft.ControlEvent) -> None:
+            self.page.pop_dialog()
+            self._open_add_car_dialog()
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Select or Add Car", size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Column(items, spacing=8, tight=True),
+            actions=[
+                ft.TextButton(content="Close", on_click=lambda _e: self.page.pop_dialog()),
+                ft.FilledButton(content="+ Add Car", bgcolor=DARK_HEADER, on_click=open_add_car),
+            ],
+        )
+        self.page.show_dialog(dialog)
+
+    def _open_add_car_dialog(self, _e: Optional[ft.ControlEvent] = None) -> None:
+        car_dd = ft.Dropdown(
+            label="Car Model",
+            value=CAR_PRESETS[0].name,
+            options=_car_dropdown_options(),
+            border_radius=12,
+            dense=True,
+            enable_search=True,
+        )
+        custom_name = ft.TextField(
+            label="Custom Car Name",
+            hint_text="Enter your car model",
+            border_radius=12,
+            dense=True,
+            visible=False,
+        )
+        fuel_dd = ft.Dropdown(
+            label="Fuel Type",
+            value=CAR_PRESETS[0].default_fuel_config,
+            options=_fuel_config_options(),
+            border_radius=12,
+            dense=True,
+        )
+        reg_field = ft.TextField(
+            label="Registration No. (optional)",
+            hint_text="e.g., DL01AB1234",
+            border_radius=12,
+            dense=True,
+        )
+
+        def on_car_pick(_ev: ft.ControlEvent) -> None:
+            chosen = car_dd.value or ""
+            custom_name.visible = chosen == CUSTOM_CAR_OPTION
+            if chosen in CAR_PRESET_MAP:
+                fuel_dd.value = CAR_PRESET_MAP[chosen].default_fuel_config
+            self.page.update()
+
+        car_dd.on_select = on_car_pick
+
+        def save_new_car(_ev: ft.ControlEvent) -> None:
+            chosen = car_dd.value or CAR_PRESETS[0].name
+            if chosen == CUSTOM_CAR_OPTION:
+                v_name = custom_name.value.strip()
+                if not v_name:
+                    self._notify("Enter your car name.", error=True)
+                    return
+                preset = None
+            else:
+                v_name = chosen
+                preset = CAR_PRESET_MAP.get(chosen)
+
+            fuel_cfg: FuelConfig = fuel_dd.value or "cng_petrol"  # type: ignore[assignment]
+            new_v = VehicleProfile(
+                id=f"veh_{datetime.now().strftime('%H%M%S%f')[:10]}",
+                vehicle_name=v_name,
+                vehicle_reg=reg_field.value.strip().upper() or "MY CAR",
+                fuel_config=fuel_cfg,
+                baseline_petrol_mileage=preset.default_liquid_mileage if preset else 18.0,
+                cng_tank_capacity_kg=(
+                    preset.default_cng_tank_kg if (preset and preset.default_cng_tank_kg > 0) else 9.5
+                ),
+            )
+            self.store.add_vehicle(
+                new_v,
+                make_active=True,
+                client=self._get_supa_client() if not self.store.is_guest else None,
+            )
+            self.page.pop_dialog()
+            self._refresh_settings_inputs()
+            self._refresh_dashboard()
+            self._refresh_account_panel()
+            self._notify(f"Switched to {new_v.vehicle_name}!")
+            self.page.update()
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Add Another Car", size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[car_dd, custom_name, fuel_dd, reg_field],
+            ),
+            actions=[
+                ft.TextButton(content="Cancel", on_click=lambda _ev: self.page.pop_dialog()),
+                ft.FilledButton(content="Add Car", bgcolor=DARK_HEADER, on_click=save_new_car),
+            ],
+        )
+        self.page.show_dialog(dialog)
 
     def _on_scope_change(self, e: ft.ControlEvent) -> None:
         self.stats_scope = next(iter(e.control.selected), "monthly")
@@ -317,6 +1022,9 @@ class CNGFuelLogApp:
         self.page.update()
 
     def _build_dashboard_chart(self, visible_trips: list[TripRecord]) -> ft.Control:
+        liq_label = "Diesel" if self.store.active_vehicle.liquid_fuel_type == "diesel" else "Petrol"
+        liq_color = DIESEL_COLOR if liq_label == "Diesel" else PETROL_COLOR
+
         if self.stats_scope == "monthly":
             if self.chart_metric == "spent":
                 year_s, mon_s = self.selected_month.split("-")
@@ -324,7 +1032,6 @@ class CNGFuelLogApp:
                 daily_spend = [0.0] * days_in_month
                 for t in visible_trips:
                     daily_spend[t.day_num - 1] += t.total_cost
-                # Cumulative monthly spend curve just like screenshot 5
                 cumulative: list[Optional[float]] = []
                 running = 0.0
                 for d_spend in daily_spend:
@@ -359,8 +1066,8 @@ class CNGFuelLogApp:
                         fill_area=True,
                     ),
                     ChartSeries(
-                        name="Petrol (km/L)",
-                        color=PETROL_COLOR,
+                        name=f"{liq_label} (km/L)",
+                        color=liq_color,
                         values=[
                             t.petrol_mileage_km_per_litre
                             if (t.petrol_km > 0 and not t.petrol_is_estimated)
@@ -400,8 +1107,8 @@ class CNGFuelLogApp:
                         fill_area=True,
                     ),
                     ChartSeries(
-                        name="Petrol (km/L)",
-                        color=PETROL_COLOR,
+                        name=f"{liq_label} (km/L)",
+                        color=liq_color,
                         values=[
                             t.petrol_mileage_km_per_litre
                             if (t.petrol_km > 0 and not t.petrol_is_estimated)
@@ -442,8 +1149,8 @@ class CNGFuelLogApp:
                     fill_area=True,
                 ),
                 ChartSeries(
-                    name="Avg Petrol (km/L)",
-                    color=PETROL_COLOR,
+                    name=f"Avg {liq_label} (km/L)",
+                    color=liq_color,
                     values=[ms.avg_petrol_mileage_km_per_litre for ms in month_stats],
                     fill_area=False,
                 ),
@@ -452,8 +1159,24 @@ class CNGFuelLogApp:
         )
 
     def _refresh_dashboard(self) -> None:
-        self.header_reg.value = self.store.settings.vehicle_reg
-        self.header_sub.value = f"{self.store.settings.vehicle_name} • CNG, PETROL"
+        veh = self.store.active_vehicle
+        fuel_lbl = FUEL_CONFIG_LABELS.get(veh.fuel_config, veh.fuel_config)
+        self.header_reg.value = veh.vehicle_reg
+        self.header_sub.value = f"{veh.vehicle_name} • {fuel_lbl}"
+
+        if self.store.is_guest:
+            self.header_sync_badge.bgcolor = "#334155"
+            self.header_sync_badge.content = ft.Text(
+                "Guest • Sign In", size=11, color=ft.Colors.WHITE, weight=ft.FontWeight.W_600
+            )
+            self.guest_banner.visible = not self.auth_screen_active
+        else:
+            self.header_sync_badge.bgcolor = CNG_COLOR
+            name = (self.store.session.full_name or self.store.session.email).split()[0]
+            self.header_sync_badge.content = ft.Text(
+                f"Synced • {name}", size=11, color=ft.Colors.WHITE, weight=ft.FontWeight.W_600
+            )
+            self.guest_banner.visible = False
 
         months = self.store.available_months()
         if self.selected_month not in months:
@@ -480,7 +1203,7 @@ class CNGFuelLogApp:
             self.kpi_spent_label.value = "Spent (Last 7 Days)"
             self.transactions_heading.value = f"Last 7 Days ({len(visible_trips)})"
         else:
-            visible_trips = self.store.trips
+            visible_trips = self.store.trips_for_active_vehicle()
             stats = self.store.compute_stats(month_key=None)
             odo_stats = self.store.compute_odometer_stats(month_key=None)
             self.kpi_spent_label.value = "Total Spent (Lifetime)"
@@ -494,13 +1217,14 @@ class CNGFuelLogApp:
         else:
             self.kpi_mileage_value.value = "—"
 
+        liq_name = "Diesel" if veh.liquid_fuel_type == "diesel" else "Petrol"
         sub_parts: list[str] = []
         if odo_stats.current_odometer_km is not None:
             sub_parts.append(f"Odo: {odo_stats.current_odometer_km:,.0f} km")
         if stats.total_km > 0:
             sub_parts.append(f"Driven: {stats.total_km:,.0f} km")
         if stats.avg_petrol_mileage_km_per_litre is not None and stats.avg_cng_mileage_km_per_kg is not None:
-            sub_parts.append(f"Petrol: {stats.avg_petrol_mileage_km_per_litre:.1f} km/L")
+            sub_parts.append(f"{liq_name}: {stats.avg_petrol_mileage_km_per_litre:.1f} km/L")
         if stats.total_saved > 0:
             sub_parts.append(f"Saved: ₹{stats.total_saved:,.0f}")
         self.kpi_sub_row.value = " • ".join(sub_parts) if sub_parts else "Tap + Log Fuel to record your first fill"
@@ -541,7 +1265,7 @@ class CNGFuelLogApp:
             self.transactions_list.controls = [
                 _card(
                     ft.Text(
-                        "No fuel logs in this view yet. Tap '+ Log Fuel' below to add a CNG, Petrol, or Mix fill.",
+                        "No fuel logs in this view yet. Tap '+ Log Fuel' below to add a CNG, Petrol, Diesel, or Mix fill.",
                         size=13,
                         color=MUTED_TEXT,
                     )
@@ -556,6 +1280,7 @@ class CNGFuelLogApp:
             "mix": ("MIX", MIX_COLOR, "#E2E8F0"),
             "cng": ("CNG", CNG_COLOR, CNG_BG),
             "petrol": ("PETROL", PETROL_COLOR, PETROL_BG),
+            "diesel": ("DIESEL", DIESEL_COLOR, DIESEL_BG),
         }
         badge_label, fg, bg = badge_map[trip.mode]
 
@@ -619,15 +1344,15 @@ class CNGFuelLogApp:
         )
 
     def _open_detail_dialog(self, trip: TripRecord) -> None:
-        """Transaction detail view matching screenshots 6-8 with Edit & Delete Log."""
-        is_petrol = trip.mode == "petrol"
-        qty_display = f"{trip.petrol_litres:.2f} L" if is_petrol else f"{trip.cng_kg:.2f} KG"
-        unit = "L" if is_petrol else "KG"
+        is_liquid = trip.mode in ("petrol", "diesel")
+        qty_display = f"{trip.petrol_litres:.2f} L" if is_liquid else f"{trip.cng_kg:.2f} KG"
+        unit = "L" if is_liquid else "KG"
         rate_val = (
             (trip.petrol_cost / trip.petrol_litres)
-            if (is_petrol and trip.petrol_litres > 0)
+            if (is_liquid and trip.petrol_litres > 0)
             else ((trip.cng_cost / trip.cng_kg) if trip.cng_kg > 0 else 0.0)
         )
+        liq_label = "Diesel" if trip.liquid_fuel_type == "diesel" else "Petrol"
 
         rows: list[ft.Control] = [
             ft.Row(
@@ -708,7 +1433,7 @@ class CNGFuelLogApp:
                         controls=[
                             ft.Text("Mix Breakdown", size=11, color=CNG_COLOR, weight=ft.FontWeight.W_700),
                             ft.Text(
-                                f"CNG: {trip.cng_km:g} km ({trip.cng_mileage_km_per_kg or 0:.2f} km/kg) • Petrol: {trip.petrol_km:g} km",
+                                f"CNG: {trip.cng_km:g} km ({trip.cng_mileage_km_per_kg or 0:.2f} km/kg) • {liq_label}: {trip.petrol_km:g} km",
                                 size=12,
                                 color=MIX_COLOR,
                             ),
@@ -732,7 +1457,7 @@ class CNGFuelLogApp:
                 ft.Text(
                     f"Mileage: {trip.petrol_mileage_km_per_litre:.2f} km/L • Driven: {trip.total_km:g} km",
                     size=12,
-                    color=PETROL_COLOR,
+                    color=DIESEL_COLOR if trip.mode == "diesel" else PETROL_COLOR,
                     weight=ft.FontWeight.W_600,
                 )
             )
@@ -744,7 +1469,7 @@ class CNGFuelLogApp:
             rows.append(ft.Text(f"Payment: {trip.payment_method}", size=12, color=MUTED_TEXT))
         rows.append(
             ft.Text(
-                f"{self.store.settings.vehicle_reg} • {self.store.settings.vehicle_name}",
+                f"{self.store.active_vehicle.vehicle_reg} • {self.store.active_vehicle.vehicle_name}",
                 size=12,
                 color=MUTED_TEXT,
             )
@@ -752,7 +1477,10 @@ class CNGFuelLogApp:
 
         def on_delete(_e: ft.ControlEvent) -> None:
             self.page.pop_dialog()
-            self.store.delete_trip(trip.id)
+            self.store.delete_trip(
+                trip.id,
+                client=self._get_supa_client() if not self.store.is_guest else None,
+            )
             self._refresh_dashboard()
             self._notify("Fuel log deleted.")
             self.page.update()
@@ -765,36 +1493,34 @@ class CNGFuelLogApp:
             title=ft.Text("Fuel Log Details", size=16, weight=ft.FontWeight.BOLD),
             content=ft.Column(rows, spacing=10, tight=True),
             actions=[
-                ft.OutlinedButton(
-                    content="Delete Log",
-                    icon=ft.Icons.DELETE_OUTLINE,
-                    on_click=on_delete,
-                ),
-                ft.FilledButton(
-                    content="Edit Log",
-                    icon=ft.Icons.EDIT,
-                    bgcolor=DARK_HEADER,
-                    on_click=on_edit,
-                ),
+                ft.OutlinedButton(content="Delete Log", icon=ft.Icons.DELETE_OUTLINE, on_click=on_delete),
+                ft.FilledButton(content="Edit Log", icon=ft.Icons.EDIT, bgcolor=DARK_HEADER, on_click=on_edit),
             ],
         )
         self.page.show_dialog(dialog)
 
     def _confirm_clear_history(self, _e: ft.ControlEvent) -> None:
-        if not self.store.trips:
+        if not self.store.trips_for_active_vehicle():
             return
 
         def close_and_clear(_ev: ft.ControlEvent) -> None:
-            self.store.clear_trips()
+            self.store.clear_trips(
+                client=self._get_supa_client() if not self.store.is_guest else None
+            )
+            self.wiz_prev_odo_input.value = ""
+            self.wiz_odo_input.value = ""
+            self.wiz_price_or_qty_input.value = ""
             self.page.pop_dialog()
+            self._refresh_settings_inputs()
+            self._refresh_account_panel()
             self._refresh_dashboard()
-            self._notify("Cleared fuel logs.")
+            self._notify("Cleared fuel logs and reset odometer for this car.")
             self.page.update()
 
         dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text("Clear all logs?"),
-            content=ft.Text("This removes all saved fuel logs from this device."),
+            title=ft.Text("Clear logs for this car?"),
+            content=ft.Text("This removes all saved fuel logs for the currently selected vehicle."),
             actions=[
                 ft.TextButton(content="Cancel", on_click=lambda _ev: self.page.pop_dialog()),
                 ft.FilledButton(content="Clear", bgcolor="#B91C1C", on_click=close_and_clear),
@@ -803,15 +1529,19 @@ class CNGFuelLogApp:
         self.page.show_dialog(dialog)
 
     # ==================================================================
-    # 2. STEP-BY-STEP LOG FUEL WIZARD (SCREENSHOTS 1-4 + MIX)
+    # 2. STEP-BY-STEP LOG FUEL WIZARD (CNG | PETROL | DIESEL | MIX)
     # ==================================================================
     def _build_wizard_controls(self) -> None:
         self.wiz_title = ft.Text("Log Fuel", size=16, weight=ft.FontWeight.BOLD, color=MIX_COLOR)
+        self.wiz_reg_pill = ft.Text(
+            self.store.active_vehicle.vehicle_reg, size=11, weight=ft.FontWeight.BOLD, color=MIX_COLOR
+        )
         self.wiz_fuel_toggle = ft.SegmentedButton(
             selected=["cng"],
             segments=[
                 ft.Segment(value="cng", label=ft.Text("CNG")),
                 ft.Segment(value="petrol", label=ft.Text("PETROL")),
+                ft.Segment(value="diesel", label=ft.Text("DIESEL")),
                 ft.Segment(value="mix", label=ft.Text("MIX")),
             ],
             on_change=self._on_wiz_fuel_change,
@@ -833,8 +1563,15 @@ class CNGFuelLogApp:
             text_align=ft.TextAlign.CENTER,
             text_style=ft.TextStyle(size=32, weight=ft.FontWeight.BOLD, color=MIX_COLOR),
             keyboard_type=ft.KeyboardType.NUMBER,
+            input_filter=FLOAT_INPUT_FILTER,
+            autocorrect=False,
+            enable_suggestions=False,
+            smart_dashes_type=False,
+            smart_quotes_type=False,
+            capitalization=ft.TextCapitalization.NONE,
             border_radius=14,
             bgcolor=CARD_BG,
+            on_change=_make_float_on_change(),
         )
         self.wiz_pay_toggle = ft.SegmentedButton(
             selected=["UPI"],
@@ -875,19 +1612,27 @@ class CNGFuelLogApp:
             border_radius=12,
         )
         self.wiz_price_or_qty_input = ft.TextField(
-            value="95",
+            value="",
+            hint_text="0.00",
             text_align=ft.TextAlign.CENTER,
             text_style=ft.TextStyle(size=30, weight=ft.FontWeight.BOLD, color=MIX_COLOR),
             keyboard_type=ft.KeyboardType.NUMBER,
+            input_filter=FLOAT_INPUT_FILTER,
+            autocorrect=False,
+            enable_suggestions=False,
+            smart_dashes_type=False,
+            smart_quotes_type=False,
+            capitalization=ft.TextCapitalization.NONE,
             border_radius=14,
             bgcolor=CARD_BG,
-            on_change=lambda _e: self._update_wiz_step2_preview(),
+            on_change=_make_float_on_change(lambda _e: self._update_wiz_step2_preview()),
         )
         self.wiz_step2_caption = ft.Text(
             "ENTER FUEL PRICE (₹/KG)", size=11, color=MUTED_TEXT, weight=ft.FontWeight.W_600
         )
         self.wiz_default_rate_btn = ft.OutlinedButton(
-            content="Use ₹95",
+            content="",
+            visible=False,
             on_click=self._apply_default_rate_chip,
         )
         self.wiz_toggle_qty_btn = ft.TextButton(
@@ -924,7 +1669,7 @@ class CNGFuelLogApp:
             ],
         )
 
-        # Step 3: Odometer Reading + Optional Petrol Split (Mix)
+        # Step 3: Odometer Reading + Optional Liquid Split (Mix Petrol or Diesel)
         self.wiz_last_odo_pill = ft.Container(
             content=ft.Text("No prior reading", size=13, weight=ft.FontWeight.W_600, color=MIX_COLOR),
             bgcolor="#F1F5F9",
@@ -941,33 +1686,45 @@ class CNGFuelLogApp:
             text_align=ft.TextAlign.CENTER,
             text_style=ft.TextStyle(size=30, weight=ft.FontWeight.BOLD, color=MIX_COLOR),
             keyboard_type=ft.KeyboardType.NUMBER,
+            input_filter=FLOAT_INPUT_FILTER,
+            autocorrect=False,
+            enable_suggestions=False,
+            smart_dashes_type=False,
+            smart_quotes_type=False,
+            capitalization=ft.TextCapitalization.NONE,
             border_radius=14,
             bgcolor=CARD_BG,
-            on_change=lambda _e: self._update_wiz_odo_delta(),
+            on_change=_make_float_on_change(lambda _e: self._update_wiz_odo_delta()),
         )
         self.wiz_odo_delta_text = ft.Text(
             "ADD ODOMETER READING", size=11, color=MUTED_TEXT, weight=ft.FontWeight.W_600
         )
+        self.wiz_mix_liquid_toggle = ft.SegmentedButton(
+            selected=["petrol"],
+            segments=[
+                ft.Segment(value="petrol", label=ft.Text("Petrol")),
+                ft.Segment(value="diesel", label=ft.Text("Diesel")),
+            ],
+            on_change=self._on_wiz_mix_liquid_change,
+        )
         self.wiz_petrol_km_input = _num_field(
-            "Petrol Distance in this run (Mix)",
+            "Liquid Fuel Distance in this run (Mix)",
             "0",
             suffix="km",
-            hint="e.g., 100 km driven on Petrol",
+            hint="e.g., 100 km driven on Petrol/Diesel",
         )
-        self.wiz_petrol_rate_input = _num_field(
-            "Petrol Rate", f"{self.store.settings.petrol_rate_per_litre:g}", suffix="₹/L", expand=True
-        )
-        self.wiz_petrol_est_input = _num_field(
-            "Est. Petrol Avg",
-            f"{self.store.settings.baseline_petrol_mileage:g}",
-            suffix="km/L",
-            expand=True,
-        )
+        self.wiz_petrol_rate_input = _num_field("Petrol Rate", "105", suffix="₹/L", expand=True)
+        self.wiz_petrol_est_input = _num_field("Est. Avg", "18", suffix="km/L", expand=True)
         self.wiz_mix_box = _card(
             ft.Column(
                 spacing=8,
                 controls=[
-                    _section_header("Mix Split (Exclude Petrol km from CNG)", ft.Icons.COMPARE_ARROWS, PETROL_COLOR),
+                    _section_header(
+                        "Mix Split (Exclude Liquid km from CNG)",
+                        ft.Icons.COMPARE_ARROWS,
+                        PETROL_COLOR,
+                    ),
+                    self.wiz_mix_liquid_toggle,
                     self.wiz_petrol_km_input,
                     ft.Row([self.wiz_petrol_rate_input, self.wiz_petrol_est_input], spacing=8),
                 ],
@@ -988,11 +1745,7 @@ class CNGFuelLogApp:
                 self.wiz_mix_box,
                 ft.Row(
                     [
-                        ft.OutlinedButton(
-                            content="Skip Odo →",
-                            on_click=self._wiz_skip_odo,
-                            expand=True,
-                        ),
+                        ft.OutlinedButton(content="Skip Odo →", on_click=self._wiz_skip_odo, expand=True),
                         ft.FilledButton(
                             content="Next →",
                             bgcolor=DARK_HEADER,
@@ -1005,15 +1758,12 @@ class CNGFuelLogApp:
             ],
         )
 
-        # Step 4: Review & Save Fuel Log (Screenshot 1)
+        # Step 4: Review & Save Fuel Log
         self.rev_amount_val = ft.Text("₹0", size=15, weight=ft.FontWeight.BOLD, color=MIX_COLOR)
         self.rev_price_val = ft.Text("₹0/KG", size=15, weight=ft.FontWeight.BOLD, color=MIX_COLOR)
         self.rev_qty_val = ft.Text("Quantity: 0.00 kgs", size=13, weight=ft.FontWeight.W_600, color=MIX_COLOR)
         self.rev_odo_val = ft.Text("Skipped", size=15, weight=ft.FontWeight.BOLD, color=MIX_COLOR)
-        self.rev_full_tank_switch = ft.Switch(
-            value=True,
-            on_change=self._on_rev_full_tank_change,
-        )
+        self.rev_full_tank_switch = ft.Switch(value=True, on_change=self._on_rev_full_tank_change)
         self.rev_preview_banner = ft.Container(visible=False)
         self.rev_note = ft.TextField(
             label="Note (optional)",
@@ -1081,11 +1831,7 @@ class CNGFuelLogApp:
                                     ft.Column(
                                         [
                                             ft.Text("Full Tank", size=14, weight=ft.FontWeight.W_600),
-                                            ft.Text(
-                                                "This helps us calculate mileage.",
-                                                size=11,
-                                                color=MUTED_TEXT,
-                                            ),
+                                            ft.Text("This helps us calculate mileage.", size=11, color=MUTED_TEXT),
                                         ],
                                         spacing=1,
                                         expand=True,
@@ -1134,18 +1880,10 @@ class CNGFuelLogApp:
             controls=[
                 ft.Row(
                     [
-                        ft.IconButton(
-                            icon=ft.Icons.ARROW_BACK,
-                            on_click=lambda _e: self._close_log_wizard(),
-                        ),
+                        ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=lambda _e: self._close_log_wizard()),
                         self.wiz_title,
                         ft.Container(
-                            content=ft.Text(
-                                self.store.settings.vehicle_reg,
-                                size=11,
-                                weight=ft.FontWeight.BOLD,
-                                color=MIX_COLOR,
-                            ),
+                            content=self.wiz_reg_pill,
                             bgcolor="#E2E8F0",
                             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                             border_radius=8,
@@ -1169,20 +1907,28 @@ class CNGFuelLogApp:
         preset_mode: Optional[str] = None,
     ) -> None:
         self.wizard_active = True
+        self.auth_screen_active = False
         self.editing_trip_id = edit_trip.id if edit_trip else None
         self.wiz_title.value = "Edit Fuel Log" if edit_trip else "Log Fuel"
         self.rev_save_btn.content = "Update Fuel Log" if edit_trip else "Save Fuel Log"
 
-        s = self.store.settings
+        veh = self.store.active_vehicle
+        self.wiz_reg_pill.value = veh.vehicle_reg
         self.log_enter_qty_mode = False
         self.wiz_toggle_qty_btn.content = "Enter quantity instead"
 
         if edit_trip is not None:
             self.log_fuel_mode = edit_trip.mode
+            self.log_mix_liquid = edit_trip.liquid_fuel_type
             self.wiz_fuel_toggle.selected = [edit_trip.mode]
-            amount = edit_trip.petrol_cost if edit_trip.mode == "petrol" else edit_trip.cng_cost
-            qty = edit_trip.petrol_litres if edit_trip.mode == "petrol" else edit_trip.cng_kg
-            rate = (amount / qty) if qty > 0 else s.cng_rate_per_kg
+            self.wiz_mix_liquid_toggle.selected = [self.log_mix_liquid]
+            is_liq = edit_trip.mode in ("petrol", "diesel")
+            amount = edit_trip.petrol_cost if is_liq else edit_trip.cng_cost
+            qty = edit_trip.petrol_litres if is_liq else edit_trip.cng_kg
+            default_r = veh.diesel_rate_per_litre if edit_trip.mode == "diesel" else (
+                veh.petrol_rate_per_litre if edit_trip.mode == "petrol" else veh.cng_rate_per_kg
+            )
+            rate = (amount / qty) if qty > 0 else default_r
             self.wiz_amount.value = f"{amount:g}"
             self.wiz_price_or_qty_input.value = f"{rate:.2f}"
             self.wiz_station.value = edit_trip.fuel_station
@@ -1195,61 +1941,75 @@ class CNGFuelLogApp:
             self.rev_note.value = edit_trip.note
             self._wiz_go_step(4, skip_validation=True)
         else:
-            mode = preset_mode or "cng"
-            self.log_fuel_mode = mode
-            self.wiz_fuel_toggle.selected = [mode]
-            default_rate = s.petrol_rate_per_litre if mode == "petrol" else s.cng_rate_per_kg
+            default_mode = preset_mode or (
+                "petrol"
+                if veh.fuel_config == "petrol"
+                else ("diesel" if veh.fuel_config == "diesel" else "cng")
+            )
+            self.log_fuel_mode = default_mode
+            self.log_mix_liquid = veh.liquid_fuel_type
+            self.wiz_fuel_toggle.selected = [default_mode]
+            self.wiz_mix_liquid_toggle.selected = [self.log_mix_liquid]
+
             self.wiz_amount.value = ""
-            self.wiz_price_or_qty_input.value = f"{default_rate:g}"
+            self.wiz_price_or_qty_input.value = ""
             self.wiz_station.value = preset_station
             self.log_payment = "UPI"
             self.wiz_pay_toggle.selected = ["UPI"]
             self.wiz_odo_input.value = ""
             self.wiz_prev_odo_input.value = ""
             self.wiz_petrol_km_input.value = "0"
-            self.wiz_petrol_rate_input.value = f"{s.petrol_rate_per_litre:g}"
-            self.wiz_petrol_est_input.value = f"{s.baseline_petrol_mileage:g}"
+            self.wiz_petrol_rate_input.value = (
+                f"{veh.default_liquid_rate:g}" if veh.default_liquid_rate > 0 else ""
+            )
+            self.wiz_petrol_est_input.value = f"{veh.baseline_petrol_mileage:g}"
             self.rev_full_tank_switch.value = True
             self.log_full_tank = True
             self.rev_note.value = ""
             self._wiz_go_step(1, skip_validation=True)
 
-        self._refresh_wizard_visibility()
+        self._refresh_view_visibility()
         self.page.update()
 
     def _close_log_wizard(self) -> None:
         self.wizard_active = False
         self.editing_trip_id = None
-        self._refresh_wizard_visibility()
+        self._refresh_view_visibility()
         self._refresh_dashboard()
         self.page.update()
 
-    def _refresh_wizard_visibility(self) -> None:
-        self.wizard_view.visible = self.wizard_active
-        self.dashboard_view.visible = (not self.wizard_active) and (self.current_tab == 0)
-        self.mix_calc_view.visible = (not self.wizard_active) and (self.current_tab == 1)
-        self.settings_view.visible = (not self.wizard_active) and (self.current_tab == 2)
-        if self.fab is not None:
-            self.fab.visible = (not self.wizard_active) and (self.current_tab == 0)
-
     def _on_wiz_fuel_change(self, e: ft.ControlEvent) -> None:
         self.log_fuel_mode = next(iter(e.control.selected), "cng")
-        s = self.store.settings
-        if not self.log_enter_qty_mode:
-            rate = s.petrol_rate_per_litre if self.log_fuel_mode == "petrol" else s.cng_rate_per_kg
-            self.wiz_price_or_qty_input.value = f"{rate:g}"
+        if not self.log_enter_qty_mode and self.editing_trip_id is None:
+            self.wiz_price_or_qty_input.value = ""
         self._sync_wiz_step2_labels()
         self._sync_wiz_step3_labels()
         if self.wizard_step == 4:
             self._sync_wiz_review()
         self.page.update()
 
+    def _on_wiz_mix_liquid_change(self, e: ft.ControlEvent) -> None:
+        self.log_mix_liquid = next(iter(e.control.selected), "petrol")
+        veh = self.store.active_vehicle
+        rate_val = (
+            veh.diesel_rate_per_litre
+            if self.log_mix_liquid == "diesel"
+            else veh.petrol_rate_per_litre
+        )
+        self.wiz_petrol_rate_input.value = f"{rate_val:g}" if rate_val > 0 else ""
+        self._sync_wiz_step3_labels()
+        self.page.update()
+
     def _on_wiz_pay_change(self, e: ft.ControlEvent) -> None:
         self.log_payment = next(iter(e.control.selected), "UPI")
 
     def _apply_default_rate_chip(self, _e: ft.ControlEvent) -> None:
-        s = self.store.settings
-        rate = s.petrol_rate_per_litre if self.log_fuel_mode == "petrol" else s.cng_rate_per_kg
+        veh = self.store.active_vehicle
+        rate = (
+            veh.diesel_rate_per_litre
+            if self.log_fuel_mode == "diesel"
+            else (veh.petrol_rate_per_litre if self.log_fuel_mode == "petrol" else veh.cng_rate_per_kg)
+        )
         if self.log_enter_qty_mode:
             self.log_enter_qty_mode = False
             self.wiz_toggle_qty_btn.content = "Enter quantity instead"
@@ -1263,9 +2023,12 @@ class CNGFuelLogApp:
         self.wiz_toggle_qty_btn.content = (
             "Enter fuel price instead" if self.log_enter_qty_mode else "Enter quantity instead"
         )
-        # Convert current value nicely if possible
         amt = _parse_optional_float(self.wiz_amount.value) if self.wiz_amount.value.strip() else None
-        cur = _parse_optional_float(self.wiz_price_or_qty_input.value) if self.wiz_price_or_qty_input.value.strip() else None
+        cur = (
+            _parse_optional_float(self.wiz_price_or_qty_input.value)
+            if self.wiz_price_or_qty_input.value.strip()
+            else None
+        )
         if amt and cur and cur > 0:
             self.wiz_price_or_qty_input.value = f"{amt / cur:.2f}"
         self._sync_wiz_step2_labels()
@@ -1273,17 +2036,26 @@ class CNGFuelLogApp:
         self.page.update()
 
     def _sync_wiz_step2_labels(self) -> None:
-        s = self.store.settings
-        unit = "L" if self.log_fuel_mode == "petrol" else "kg"
-        rate_default = s.petrol_rate_per_litre if self.log_fuel_mode == "petrol" else s.cng_rate_per_kg
-        self.wiz_default_rate_btn.content = f"Use ₹{rate_default:g}/{unit}"
+        veh = self.store.active_vehicle
+        is_liq = self.log_fuel_mode in ("petrol", "diesel")
+        unit = "L" if is_liq else "kg"
+        rate_default = (
+            veh.diesel_rate_per_litre
+            if self.log_fuel_mode == "diesel"
+            else (veh.petrol_rate_per_litre if self.log_fuel_mode == "petrol" else veh.cng_rate_per_kg)
+        )
+        if rate_default > 0:
+            self.wiz_default_rate_btn.content = f"Use last: ₹{rate_default:g}/{unit}"
+            self.wiz_default_rate_btn.visible = True
+        else:
+            self.wiz_default_rate_btn.visible = False
         if self.log_enter_qty_mode:
             self.wiz_step2_caption.value = f"ENTER QUANTITY ({unit.upper()})"
         else:
             self.wiz_step2_caption.value = f"ENTER FUEL PRICE (₹/{unit.upper()})"
 
     def _update_wiz_step2_preview(self) -> None:
-        unit = "L" if self.log_fuel_mode == "petrol" else "kg"
+        unit = "L" if self.log_fuel_mode in ("petrol", "diesel") else "kg"
         try:
             amt = _parse_optional_float(self.wiz_amount.value) or 0.0
             val = _parse_optional_float(self.wiz_price_or_qty_input.value) or 0.0
@@ -1314,8 +2086,10 @@ class CNGFuelLogApp:
             )
             self.wiz_prev_odo_input.visible = True
 
-        # Mix petrol split is shown for MIX or CNG (so user can always separate petrol km!)
         self.wiz_mix_box.visible = self.log_fuel_mode in ("mix", "cng")
+        liq_label = "Diesel" if self.log_mix_liquid == "diesel" else "Petrol"
+        self.wiz_petrol_km_input.label = f"{liq_label} Distance in this run (Mix)"
+        self.wiz_petrol_rate_input.label = f"{liq_label} Rate"
         self._update_wiz_odo_delta()
 
     def _update_wiz_odo_delta(self) -> None:
@@ -1409,11 +2183,17 @@ class CNGFuelLogApp:
         petrol_rate = _parse_optional_float(self.wiz_petrol_rate_input.value)
         est_petrol_avg = (
             _parse_optional_float(self.wiz_petrol_est_input.value)
-            or self.store.settings.baseline_petrol_mileage
+            or self.store.active_vehicle.baseline_petrol_mileage
+        )
+
+        liq_type = (
+            "diesel"
+            if self.log_fuel_mode == "diesel"
+            else ("petrol" if self.log_fuel_mode == "petrol" else self.log_mix_liquid)
         )
 
         payload = build_fuel_log_payload(
-            mode=self.log_fuel_mode,
+            mode=self.log_fuel_mode,  # type: ignore[arg-type]
             amount_paid=amt,
             unit_price=unit_price,
             quantity=quantity,
@@ -1423,20 +2203,20 @@ class CNGFuelLogApp:
             petrol_km=petrol_km,
             petrol_rate=petrol_rate,
             assumed_petrol_mileage=est_petrol_avg,
+            liquid_fuel_type=liq_type,  # type: ignore[arg-type]
         )
         return payload, curr_odo, prev_odo
 
     def _sync_wiz_review(self) -> None:
-        unit = "L" if self.log_fuel_mode == "petrol" else "kg"
+        is_liq = self.log_fuel_mode in ("petrol", "diesel")
+        unit = "L" if is_liq else "kg"
         try:
             payload, curr_odo, _ = self._extract_wizard_payload()
         except ValidationError:
             return
 
-        cng_cost = payload["cng_cost"]
-        p_cost = payload["petrol_cost"]
-        paid_amt = p_cost if payload["mode"] == "petrol" else cng_cost
-        qty = payload["petrol_litres"] if payload["mode"] == "petrol" else payload["cng_kg"]
+        paid_amt = payload["petrol_cost"] if payload["mode"] in ("petrol", "diesel") else payload["cng_cost"]
+        qty = payload["petrol_litres"] if payload["mode"] in ("petrol", "diesel") else payload["cng_kg"]
         rate = (paid_amt / qty) if qty > 0 else 0.0
 
         self.rev_amount_val.value = f"₹{paid_amt:,.2f}"
@@ -1446,10 +2226,11 @@ class CNGFuelLogApp:
         self.rev_station_label.value = self.wiz_station.value.strip() or "Not set"
         self.rev_payment_label.value = self.log_payment
 
+        liq_label = "Diesel" if payload.get("liquid_fuel_type") == "diesel" else "Petrol"
         if payload["cng_mileage_km_per_kg"] is not None:
             msg = f"Pure CNG Mileage: {payload['cng_mileage_km_per_kg']:.2f} km/kg"
             if payload["mode"] == "mix":
-                msg += f" ({payload['cng_km']:g} km CNG, {payload['petrol_km']:g} km Petrol excluded)"
+                msg += f" ({payload['cng_km']:g} km CNG, {payload['petrol_km']:g} km {liq_label} excluded)"
             self.rev_preview_banner.content = _card(
                 ft.Text(msg, size=13, weight=ft.FontWeight.W_700, color=CNG_COLOR),
                 border_color="#99F6E4",
@@ -1457,12 +2238,13 @@ class CNGFuelLogApp:
             )
             self.rev_preview_banner.visible = True
         elif payload["petrol_mileage_km_per_litre"] is not None:
+            color = DIESEL_COLOR if payload["mode"] == "diesel" else PETROL_COLOR
             self.rev_preview_banner.content = _card(
                 ft.Text(
-                    f"Petrol Mileage: {payload['petrol_mileage_km_per_litre']:.2f} km/L ({payload['petrol_km']:g} km)",
+                    f"{liq_label} Mileage: {payload['petrol_mileage_km_per_litre']:.2f} km/L ({payload['petrol_km']:g} km)",
                     size=13,
                     weight=ft.FontWeight.W_700,
-                    color=PETROL_COLOR,
+                    color=color,
                 ),
                 border_color="#FDE68A",
                 bgcolor="#FFFBEB",
@@ -1480,6 +2262,7 @@ class CNGFuelLogApp:
 
         station = self.wiz_station.value.strip()
         note = self.rev_note.value.strip() or station or f"{payload['mode'].upper()} fill"
+        client = self._get_supa_client() if not self.store.is_guest else None
 
         if self.editing_trip_id is not None:
             self.store.update_trip(
@@ -1489,6 +2272,7 @@ class CNGFuelLogApp:
                 full_tank=bool(self.rev_full_tank_switch.value),
                 fuel_station=station,
                 payment_method=self.log_payment,
+                client=client,
                 **payload,
             )
             self._notify("Fuel log updated!")
@@ -1500,37 +2284,52 @@ class CNGFuelLogApp:
                 full_tank=bool(self.rev_full_tank_switch.value),
                 fuel_station=station,
                 payment_method=self.log_payment,
+                client=client,
                 **payload,
             )
             self.selected_month = saved.month_key
-            self._notify("Fuel log saved!")
+            self._notify(
+                "Fuel log saved locally (Guest)!"
+                if self.store.is_guest
+                else "Fuel log saved & synced!"
+            )
 
-        self.set_curr_odo.value = (
-            f"{self.store.settings.current_odometer_km:g}"
-            if self.store.settings.current_odometer_km is not None
-            else ""
-        )
-        self.set_init_odo.value = (
-            f"{self.store.settings.initial_odometer_km:g}"
-            if self.store.settings.initial_odometer_km is not None
-            else ""
-        )
+        self._refresh_settings_inputs()
         self._close_log_wizard()
 
     # ==================================================================
-    # 3. QUICK MIX CALCULATOR TAB
+    # 3. QUICK MIX CALCULATOR TAB (CNG + PETROL OR DIESEL)
     # ==================================================================
     def _build_mix_calc_controls(self) -> None:
-        s = self.store.settings
+        veh = self.store.active_vehicle
+        self.mix_calc_liquid = veh.liquid_fuel_type
+        self.mix_calc_liquid_toggle = ft.SegmentedButton(
+            selected=[self.mix_calc_liquid],
+            segments=[
+                ft.Segment(value="petrol", label=ft.Text("CNG + Petrol")),
+                ft.Segment(value="diesel", label=ft.Text("CNG + Diesel")),
+            ],
+            on_change=self._on_mix_calc_liquid_change,
+        )
         self.mix_cng_km = _num_field("CNG Distance", "300", suffix="km", expand=True)
         self.mix_petrol_km = _num_field("Petrol Distance", "100", suffix="km", expand=True)
         self.mix_cng_kg = _num_field("CNG Filled", "9", suffix="kg", expand=True)
-        self.mix_cng_rate = _num_field("CNG Rate", f"{s.cng_rate_per_kg:g}", suffix="₹/kg", expand=True)
+        self.mix_cng_rate = _num_field(
+            "CNG Rate",
+            f"{veh.cng_rate_per_kg:g}" if veh.cng_rate_per_kg > 0 else "",
+            suffix="₹/kg",
+            hint="Enter ₹/kg",
+            expand=True,
+        )
         self.mix_petrol_rate = _num_field(
-            "Petrol Rate", f"{s.petrol_rate_per_litre:g}", suffix="₹/L", expand=True
+            "Petrol Rate",
+            f"{veh.default_liquid_rate:g}" if veh.default_liquid_rate > 0 else "",
+            suffix="₹/L",
+            hint="Optional ₹/L",
+            expand=True,
         )
         self.mix_petrol_avg = _num_field(
-            "Petrol Avg", f"{s.baseline_petrol_mileage:g}", suffix="km/L", expand=True
+            "Petrol Avg", f"{veh.baseline_petrol_mileage:g}", suffix="km/L", expand=True
         )
         self.mix_calc_result_box = ft.Column(spacing=10, visible=False)
 
@@ -1542,9 +2341,9 @@ class CNGFuelLogApp:
                     ft.Column(
                         spacing=6,
                         controls=[
-                            _section_header("Quick Mix Calculator (CNG + Petrol)", ft.Icons.COMPARE_ARROWS, MIX_COLOR),
+                            _section_header("Quick Mix Calculator", ft.Icons.COMPARE_ARROWS, MIX_COLOR),
                             ft.Text(
-                                "Calculates pure CNG mileage separately from Petrol km and auto-saves to Fuel Logs.",
+                                "Calculates pure CNG mileage separately from Petrol/Diesel km and saves to your active car's logs.",
                                 size=12,
                                 color=MUTED_TEXT,
                             ),
@@ -1557,6 +2356,7 @@ class CNGFuelLogApp:
                     ft.Column(
                         spacing=10,
                         controls=[
+                            self.mix_calc_liquid_toggle,
                             ft.Row([self.mix_cng_km, self.mix_petrol_km], spacing=10),
                             ft.Row([self.mix_cng_kg, self.mix_cng_rate], spacing=10),
                             ft.Row([self.mix_petrol_rate, self.mix_petrol_avg], spacing=10),
@@ -1578,14 +2378,29 @@ class CNGFuelLogApp:
             ],
         )
 
+    def _on_mix_calc_liquid_change(self, e: ft.ControlEvent) -> None:
+        self.mix_calc_liquid = next(iter(e.control.selected), "petrol")  # type: ignore[assignment]
+        veh = self.store.active_vehicle
+        label = "Diesel" if self.mix_calc_liquid == "diesel" else "Petrol"
+        self.mix_petrol_km.label = f"{label} Distance"
+        self.mix_petrol_rate.label = f"{label} Rate"
+        self.mix_petrol_avg.label = f"{label} Avg"
+        rate_val = (
+            veh.diesel_rate_per_litre
+            if self.mix_calc_liquid == "diesel"
+            else veh.petrol_rate_per_litre
+        )
+        self.mix_petrol_rate.value = f"{rate_val:g}" if rate_val > 0 else ""
+        self.page.update()
+
     def _calculate_quick_mix(self, _e: ft.ControlEvent) -> None:
         try:
             cng_km = _parse_required_float(self.mix_cng_km.value, "CNG distance (km)")
-            petrol_km = _parse_required_float(self.mix_petrol_km.value, "Petrol distance (km)")
+            petrol_km = _parse_required_float(self.mix_petrol_km.value, "Liquid fuel distance (km)")
             cng_kg = _parse_required_float(self.mix_cng_kg.value, "CNG filled (kg)")
             cng_rate = _parse_required_float(self.mix_cng_rate.value, "CNG rate (₹/kg)")
             petrol_rate = _parse_optional_float(self.mix_petrol_rate.value)
-            petrol_avg = _parse_required_float(self.mix_petrol_avg.value, "Petrol avg (km/L)")
+            petrol_avg = _parse_required_float(self.mix_petrol_avg.value, "Liquid avg (km/L)")
 
             res = calculate_mix(
                 cng_kg=cng_kg,
@@ -1594,14 +2409,16 @@ class CNGFuelLogApp:
                 cng_rate_per_kg=cng_rate,
                 petrol_rate_per_litre=petrol_rate,
                 assumed_petrol_mileage=petrol_avg,
+                liquid_fuel_type=self.mix_calc_liquid,
             )
         except ValidationError as exc:
             self._notify(str(exc), error=True)
             return
 
+        liq_label = "Diesel" if self.mix_calc_liquid == "diesel" else "Petrol"
         saved = self.store.add_trip(
             mode="mix",
-            note=f"{res.cng_km:g} km CNG + {res.petrol_km:g} km Petrol",
+            note=f"{res.cng_km:g} km CNG + {res.petrol_km:g} km {liq_label}",
             cng_km=res.cng_km,
             petrol_km=res.petrol_km,
             total_km=res.total_km,
@@ -1615,6 +2432,8 @@ class CNGFuelLogApp:
             total_cost=res.total_cost,
             blended_cost_per_km=res.blended_cost_per_km,
             savings_vs_pure_petrol=res.savings_vs_pure_petrol,
+            liquid_fuel_type=self.mix_calc_liquid,
+            client=self._get_supa_client() if not self.store.is_guest else None,
         )
         self.selected_month = saved.month_key
 
@@ -1630,7 +2449,7 @@ class CNGFuelLogApp:
                             [
                                 _metric_tile("CNG Cost", f"₹{res.cng_cost:,.2f}", f"₹{res.cng_cost_per_km:.2f}/km", CNG_COLOR),
                                 _metric_tile("Blended/km", f"₹{res.blended_cost_per_km:.2f}", f"Total ₹{res.total_cost:,.2f}", MIX_COLOR),
-                                _metric_tile("Saved", savings_str, f"{res.savings_pct or 0:.1f}% vs petrol", "#15803D"),
+                                _metric_tile(f"Saved vs {liq_label}", savings_str, f"{res.savings_pct or 0:.1f}% saved", "#15803D"),
                             ],
                             spacing=8,
                         ),
@@ -1641,38 +2460,62 @@ class CNGFuelLogApp:
         ]
         self.mix_calc_result_box.visible = True
         self._refresh_dashboard()
-        self._notify("Mix mileage calculated & saved to Fuel Logs!")
+        self._notify("Mix mileage calculated & saved!")
         self.page.update()
 
     # ==================================================================
-    # 4. SETUP / VEHICLE PROFILE TAB
+    # 4. VEHICLE, MULTI-CAR & CLOUD ACCOUNT TAB
     # ==================================================================
     def _build_settings_controls(self) -> None:
-        s = self.store.settings
+        veh = self.store.active_vehicle
+        self.account_card_holder = ft.Column(spacing=8)
+        self.cars_list_holder = ft.Column(spacing=8)
+
         self.set_vehicle = ft.TextField(
-            label="Car Model", value=s.vehicle_name, border_radius=12, dense=True, bgcolor=CARD_BG
+            label="Car Model", value=veh.vehicle_name, border_radius=12, dense=True, bgcolor=CARD_BG
         )
         self.set_reg = ft.TextField(
-            label="Registration No.", value=s.vehicle_reg, border_radius=12, dense=True, bgcolor=CARD_BG
+            label="Registration No.", value=veh.vehicle_reg, border_radius=12, dense=True, bgcolor=CARD_BG
         )
-        self.set_cng_rate = _num_field("Default CNG Price", f"{s.cng_rate_per_kg:g}", suffix="₹/kg")
+        self.set_fuel_cfg = ft.Dropdown(
+            label="Fuel Configuration",
+            value=veh.fuel_config,
+            options=_fuel_config_options(),
+            border_radius=12,
+            dense=True,
+        )
+        self.set_cng_rate = _num_field(
+            "Last/Default CNG Price (optional)",
+            f"{veh.cng_rate_per_kg:g}" if veh.cng_rate_per_kg > 0 else "",
+            suffix="₹/kg",
+            hint="Enter at pump or set here",
+        )
         self.set_petrol_rate = _num_field(
-            "Default Petrol Price", f"{s.petrol_rate_per_litre:g}", suffix="₹/L"
+            "Last/Default Petrol Price (optional)",
+            f"{veh.petrol_rate_per_litre:g}" if veh.petrol_rate_per_litre > 0 else "",
+            suffix="₹/L",
+            hint="Optional",
+        )
+        self.set_diesel_rate = _num_field(
+            "Last/Default Diesel Price (optional)",
+            f"{veh.diesel_rate_per_litre:g}" if veh.diesel_rate_per_litre > 0 else "",
+            suffix="₹/L",
+            hint="Optional",
         )
         self.set_petrol_avg = _num_field(
-            "Baseline Petrol Mileage", f"{s.baseline_petrol_mileage:g}", suffix="km/L"
+            "Baseline Petrol/Diesel Mileage", f"{veh.baseline_petrol_mileage:g}", suffix="km/L"
         )
         self.set_cng_tank = _num_field(
-            "CNG Cylinder Reference", f"{s.cng_tank_capacity_kg:g}", suffix="kg"
+            "CNG Cylinder Reference", f"{veh.cng_tank_capacity_kg:g}", suffix="kg"
         )
         self.set_init_odo = _num_field(
             "Starting Odometer (optional)",
-            f"{s.initial_odometer_km:g}" if s.initial_odometer_km is not None else "",
+            f"{veh.initial_odometer_km:g}" if veh.initial_odometer_km is not None else "",
             suffix="km",
         )
         self.set_curr_odo = _num_field(
             "Current Odometer (optional)",
-            f"{s.current_odometer_km:g}" if s.current_odometer_km is not None else "",
+            f"{veh.current_odometer_km:g}" if veh.current_odometer_km is not None else "",
             suffix="km",
         )
 
@@ -1680,41 +2523,244 @@ class CNGFuelLogApp:
             spacing=12,
             visible=False,
             controls=[
+                self.account_card_holder,
+                _card(
+                    ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Row(
+                                [
+                                    _section_header("My Cars", ft.Icons.DIRECTIONS_CAR, MIX_COLOR),
+                                    ft.TextButton(
+                                        content="+ Add Car",
+                                        on_click=self._open_add_car_dialog,
+                                    ),
+                                ],
+                                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            ),
+                            self.cars_list_holder,
+                        ],
+                    )
+                ),
                 _card(
                     ft.Column(
                         spacing=10,
                         controls=[
-                            _section_header("Vehicle & Fuel Defaults", ft.Icons.TUNE, MIX_COLOR),
+                            _section_header("Active Car Settings", ft.Icons.TUNE, MIX_COLOR),
                             self.set_vehicle,
                             self.set_reg,
+                            self.set_fuel_cfg,
                             self.set_cng_rate,
                             self.set_petrol_rate,
+                            self.set_diesel_rate,
                             self.set_petrol_avg,
                             self.set_cng_tank,
                             self.set_init_odo,
                             self.set_curr_odo,
                             ft.FilledButton(
-                                content="Save Defaults",
+                                content="Save Car Settings",
                                 icon=ft.Icons.SAVE,
                                 bgcolor=DARK_HEADER,
                                 on_click=self._save_settings,
                             ),
                         ],
                     )
-                )
+                ),
             ],
         )
 
+    def _refresh_settings_inputs(self) -> None:
+        veh = self.store.active_vehicle
+        self.set_vehicle.value = veh.vehicle_name
+        self.set_reg.value = veh.vehicle_reg
+        self.set_fuel_cfg.value = veh.fuel_config
+        self.set_cng_rate.value = f"{veh.cng_rate_per_kg:g}" if veh.cng_rate_per_kg > 0 else ""
+        self.set_petrol_rate.value = (
+            f"{veh.petrol_rate_per_litre:g}" if veh.petrol_rate_per_litre > 0 else ""
+        )
+        self.set_diesel_rate.value = (
+            f"{veh.diesel_rate_per_litre:g}" if veh.diesel_rate_per_litre > 0 else ""
+        )
+        self.set_petrol_avg.value = f"{veh.baseline_petrol_mileage:g}"
+        self.set_cng_tank.value = f"{veh.cng_tank_capacity_kg:g}"
+        self.set_init_odo.value = f"{veh.initial_odometer_km:g}" if veh.initial_odometer_km is not None else ""
+        self.set_curr_odo.value = f"{veh.current_odometer_km:g}" if veh.current_odometer_km is not None else ""
+
+        self.mix_calc_liquid = veh.liquid_fuel_type
+        self.mix_calc_liquid_toggle.selected = [self.mix_calc_liquid]
+        self.mix_cng_rate.value = f"{veh.cng_rate_per_kg:g}" if veh.cng_rate_per_kg > 0 else ""
+        self.mix_petrol_rate.value = (
+            f"{veh.default_liquid_rate:g}" if veh.default_liquid_rate > 0 else ""
+        )
+        self.mix_petrol_avg.value = f"{veh.baseline_petrol_mileage:g}"
+
+    def _refresh_account_panel(self) -> None:
+        if self.store.is_guest:
+            pending_count = len([t for t in self.store.trips if not t.synced_to_cloud])
+            self.account_card_holder.controls = [
+                _card(
+                    ft.Column(
+                        spacing=8,
+                        controls=[
+                            _section_header("Account • Guest Mode", ft.Icons.PERSON_OUTLINE, PETROL_COLOR),
+                            ft.Text(
+                                f"Cloud sync is disabled in Guest Mode. {pending_count} local log(s) will auto-upload when you sign in.",
+                                size=12,
+                                color=MUTED_TEXT,
+                            ),
+                            ft.Row(
+                                [
+                                    ft.FilledButton(
+                                        content="Sign In / Sync",
+                                        icon=ft.Icons.CLOUD_UPLOAD,
+                                        bgcolor=DARK_HEADER,
+                                        on_click=lambda _e: self._open_auth_screen("signin"),
+                                        expand=True,
+                                    ),
+                                    ft.OutlinedButton(
+                                        content="Create Account",
+                                        on_click=lambda _e: self._open_auth_screen("signup"),
+                                        expand=True,
+                                    ),
+                                ],
+                                spacing=8,
+                            ),
+                        ],
+                    ),
+                    border_color="#FDE68A",
+                    bgcolor="#FFFBEB",
+                )
+            ]
+        else:
+            sess = self.store.session
+            self.account_card_holder.controls = [
+                _card(
+                    ft.Column(
+                        spacing=8,
+                        controls=[
+                            _section_header("Cloud Account (Supabase)", ft.Icons.CLOUD_DONE, CNG_COLOR),
+                            ft.Text(
+                                f"{sess.full_name or 'Driver'} • {sess.email} ({sess.provider.title()})",
+                                size=13,
+                                weight=ft.FontWeight.W_600,
+                                color=MIX_COLOR,
+                            ),
+                            ft.Row(
+                                [
+                                    ft.OutlinedButton(
+                                        content="Sync Now",
+                                        icon=ft.Icons.SYNC,
+                                        on_click=lambda _e: self._sync_cloud_now(),
+                                        expand=True,
+                                    ),
+                                    ft.OutlinedButton(
+                                        content="Sign Out",
+                                        icon=ft.Icons.LOGOUT,
+                                        on_click=self._on_sign_out_clicked,
+                                        expand=True,
+                                    ),
+                                ],
+                                spacing=8,
+                            ),
+                        ],
+                    ),
+                    border_color="#99F6E4",
+                    bgcolor="#F0FDFA",
+                )
+            ]
+
+        car_rows: list[ft.Control] = []
+        for veh in self.store.vehicles:
+            is_active = veh.id == self.store.active_vehicle_id
+            fuel_lbl = FUEL_CONFIG_LABELS.get(veh.fuel_config, veh.fuel_config)
+
+            def on_pick(_e, vid=veh.id) -> None:
+                self.store.switch_vehicle(
+                    vid, client=self._get_supa_client() if not self.store.is_guest else None
+                )
+                self._refresh_settings_inputs()
+                self._refresh_dashboard()
+                self._refresh_account_panel()
+                self.page.update()
+
+            def on_del(_e, vid=veh.id) -> None:
+                if self.store.delete_vehicle(
+                    vid, client=self._get_supa_client() if not self.store.is_guest else None
+                ):
+                    self._refresh_settings_inputs()
+                    self._refresh_dashboard()
+                    self._refresh_account_panel()
+                    self._notify("Vehicle removed.")
+                    self.page.update()
+
+            row_actions: list[ft.Control] = [
+                ft.TextButton(
+                    content="Active" if is_active else "Use",
+                    disabled=is_active,
+                    on_click=on_pick,
+                )
+            ]
+            if len(self.store.vehicles) > 1:
+                row_actions.append(
+                    ft.IconButton(
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        icon_size=18,
+                        icon_color=MUTED_TEXT,
+                        on_click=on_del,
+                    )
+                )
+
+            car_rows.append(
+                ft.Container(
+                    padding=10,
+                    border_radius=12,
+                    bgcolor=CNG_BG if is_active else "#F8FAFC",
+                    border=ft.Border.all(1, CNG_COLOR if is_active else BORDER_COLOR),
+                    content=ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(
+                                        f"{veh.vehicle_name} ({veh.vehicle_reg})",
+                                        size=13,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=MIX_COLOR,
+                                    ),
+                                    ft.Text(fuel_lbl, size=11, color=MUTED_TEXT),
+                                ],
+                                spacing=1,
+                                expand=True,
+                            ),
+                            ft.Row(row_actions, spacing=2),
+                        ]
+                    ),
+                )
+            )
+        self.cars_list_holder.controls = car_rows
+
+    def _on_sign_out_clicked(self, _e: ft.ControlEvent) -> None:
+        self.store.sign_out(client=self._get_supa_client())
+        self.auth_screen_active = True
+        self._refresh_auth_hint()
+        self._refresh_dashboard()
+        self._refresh_account_panel()
+        self._refresh_view_visibility()
+        self._notify("Signed out.")
+        self.page.update()
+
     def _save_settings(self, _e: ft.ControlEvent) -> None:
         try:
-            cng_rate = _parse_required_float(self.set_cng_rate.value, "Default CNG price")
-            petrol_rate = _parse_required_float(self.set_petrol_rate.value, "Default Petrol price")
-            petrol_avg = _parse_required_float(self.set_petrol_avg.value, "Baseline Petrol mileage")
+            cng_rate = _parse_optional_float(self.set_cng_rate.value) or 0.0
+            petrol_rate = _parse_optional_float(self.set_petrol_rate.value) or 0.0
+            diesel_rate = _parse_optional_float(self.set_diesel_rate.value) or 0.0
+            petrol_avg = _parse_required_float(self.set_petrol_avg.value, "Baseline mileage")
             cng_tank = _parse_required_float(self.set_cng_tank.value, "CNG tank capacity")
             init_odo = _parse_optional_float(self.set_init_odo.value)
             curr_odo = _parse_optional_float(self.set_curr_odo.value)
-            if cng_rate <= 0 or petrol_rate <= 0 or petrol_avg <= 0 or cng_tank <= 0:
-                raise ValidationError("Fuel prices, mileage, and tank capacity must be > 0.")
+            if cng_rate < 0 or petrol_rate < 0 or diesel_rate < 0:
+                raise ValidationError("Fuel prices cannot be negative.")
+            if petrol_avg <= 0 or cng_tank <= 0:
+                raise ValidationError("Baseline mileage and tank capacity must be > 0.")
             if (init_odo is not None and init_odo < 0) or (curr_odo is not None and curr_odo < 0):
                 raise ValidationError("Odometer cannot be negative.")
             if init_odo is not None and curr_odo is not None and curr_odo < init_odo:
@@ -1723,27 +2769,45 @@ class CNGFuelLogApp:
             self._notify(str(exc), error=True)
             return
 
-        new_settings = AppSettings(
+        fuel_cfg: FuelConfig = self.set_fuel_cfg.value or "cng_petrol"  # type: ignore[assignment]
+        updated_veh = VehicleProfile(
+            id=self.store.active_vehicle.id,
             vehicle_name=self.set_vehicle.value.strip() or "My CNG Car",
             vehicle_reg=self.set_reg.value.strip().upper() or "MY CAR",
+            fuel_config=fuel_cfg,
             cng_rate_per_kg=cng_rate,
             petrol_rate_per_litre=petrol_rate,
+            diesel_rate_per_litre=diesel_rate,
             baseline_petrol_mileage=petrol_avg,
             cng_tank_capacity_kg=cng_tank,
             initial_odometer_km=init_odo,
             current_odometer_km=curr_odo,
         )
-        self.store.update_settings(new_settings)
-        self.mix_cng_rate.value = f"{cng_rate:g}"
-        self.mix_petrol_rate.value = f"{petrol_rate:g}"
-        self.mix_petrol_avg.value = f"{petrol_avg:g}"
+        self.store.update_settings(
+            updated_veh,
+            client=self._get_supa_client() if not self.store.is_guest else None,
+        )
+        self._refresh_settings_inputs()
         self._refresh_dashboard()
-        self._notify("Vehicle defaults saved!")
+        self._refresh_account_panel()
+        self._notify("Vehicle settings saved!")
         self.page.update()
 
     # ==================================================================
     # SHELL & NAVIGATION
     # ==================================================================
+    def _refresh_view_visibility(self) -> None:
+        self.auth_view.visible = self.auth_screen_active
+        self.wizard_view.visible = (not self.auth_screen_active) and self.wizard_active
+        show_tabs = (not self.auth_screen_active) and (not self.wizard_active)
+        self.dashboard_view.visible = show_tabs and (self.current_tab == 0)
+        self.mix_calc_view.visible = show_tabs and (self.current_tab == 1)
+        self.settings_view.visible = show_tabs and (self.current_tab == 2)
+        if self.fab is not None:
+            self.fab.visible = show_tabs and (self.current_tab == 0)
+        if self.nav_bar is not None:
+            self.nav_bar.visible = not self.auth_screen_active
+
     def _mount_shell(self) -> None:
         self.fab = ft.FloatingActionButton(
             content="Log Fuel",
@@ -1773,6 +2837,7 @@ class CNGFuelLogApp:
             content=ft.Column(
                 spacing=12,
                 controls=[
+                    self.auth_view,
                     self.dashboard_view,
                     self.wizard_view,
                     self.mix_calc_view,
@@ -1791,15 +2856,19 @@ class CNGFuelLogApp:
                 ],
             )
         )
-        self._refresh_wizard_visibility()
+        self._refresh_auth_hint()
+        self._refresh_view_visibility()
 
     def _switch_tab(self, idx: int) -> None:
+        self.auth_screen_active = False
         self.wizard_active = False
         self.current_tab = idx
         self.nav_bar.selected_index = idx
         if idx == 0:
             self._refresh_dashboard()
-        self._refresh_wizard_visibility()
+        elif idx == 2:
+            self._refresh_account_panel()
+        self._refresh_view_visibility()
         self.page.update()
 
     def _on_nav_change(self, e: ft.ControlEvent) -> None:

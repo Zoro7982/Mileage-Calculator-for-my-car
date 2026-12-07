@@ -1,10 +1,11 @@
 [project]
 name = "cng-mix-fuel-log"
-version = "1.0.0"
-description = "Dual-fuel CNG & Petrol fuel log and mileage calculator mobile app"
+version = "1.1.0"
+description = "Dual-fuel CNG, Petrol, Diesel & Mix fuel log mobile app with Supabase sync"
 requires-python = ">=3.10"
 dependencies = [
     "flet>=1.1.0",
+    "httpx>=0.28.0",
 ]
 
 [tool.flet]
